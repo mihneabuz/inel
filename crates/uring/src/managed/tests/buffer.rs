@@ -1,4 +1,4 @@
-use crate::managed::{IoBuf, IoBufMut};
+use crate::managed::{IoBuf, IoBufExt, IoBufMut};
 
 /// `(offset, len)` of the bytes `buf` exposes for writes, relative to `base`.
 fn window<B: IoBuf>(buf: B, base: *const u8) -> (usize, usize) {

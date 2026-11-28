@@ -9,7 +9,7 @@ use rustix::{
 
 use crate::{
     managed::{
-        DirectFd, IoSrc, RawSrc, SelectBuf, SelectGroup, UringFd, UringProxy,
+        DirectFd, IoSrc, RawSrc, SelectBuf, SelectPool, UringFd, UringProxy,
         buffer::{InFlight, IoBuf, IoBufMut},
         cancellation::Cancellation,
         completion::CompletionResult,
@@ -168,55 +168,55 @@ unsafe impl<U: UringProxy, B: IoBuf, O: Offset> SingleOp<U> for Write<'_, B, O> 
     }
 }
 
-/// A read into a buffer the kernel picks from `group` once data is available,
+/// A read into a buffer the kernel picks from `pool` once data is available,
 /// so idle reads don't tie up memory.
 ///
-/// Holds its own handle to the group, which is kept until the op's final CQE
-/// (also when cancelled), so the group stays alive while the kernel may pick
+/// Holds its own handle to the pool, which is kept until the op's final CQE
+/// (also when cancelled), so the pool stays alive while the kernel may pick
 /// from it.
 ///
-/// Fails with `ENOBUFS` if the group has no free buffer at that point; on
+/// Fails with `ENOBUFS` if the pool has no free buffer at that point; on
 /// pollable fds nothing was read then, so the read can simply be retried.
 pub struct ReadSelect<'a, O: Offset = Current> {
     src: RawSrc<'a>,
-    group: SelectGroup,
+    pool: SelectPool,
     offset: O,
 }
 
 impl<'a> ReadSelect<'a> {
-    pub fn new(src: &'a impl IoSrc, group: &SelectGroup) -> Self {
+    pub fn new(src: &'a impl IoSrc, pool: &SelectPool) -> Self {
         Self {
             src: src.raw_src(),
-            group: group.clone(),
+            pool: pool.clone(),
             offset: Current,
         }
     }
 }
 
 impl<'a> ReadSelect<'a, At> {
-    pub fn new_at(src: &'a impl IoSrc, group: &SelectGroup, offset: usize) -> Self {
+    pub fn new_at(src: &'a impl IoSrc, pool: &SelectPool, offset: usize) -> Self {
         Self {
             src: src.raw_src(),
-            group: group.clone(),
+            pool: pool.clone(),
             offset: At(offset),
         }
     }
 }
 
 // SAFETY: the SQE references no memory, the kernel picks a buffer from the
-// group, whose handle is handed over on cancel
+// pool, whose handle is handed over on cancel
 unsafe impl<O: Offset> Op for ReadSelect<'_, O> {
     fn prep(&mut self, sqe: &mut Sqe, hints: &mut Hints, _scratch: &Scratch) {
-        let size = self.group.buffer_size();
+        let size = self.pool.buffer_size();
         let offset = self.offset.position();
         sqe.prep_read(self.src.raw_fd(), ptr::null_mut(), size, offset);
         sqe.add_flag(self.src.flags());
-        sqe.buffer_select(self.group.id().as_raw());
-        hints.set_used_group_id(self.group.id());
+        sqe.buffer_select(self.pool.id().as_raw());
+        hints.set_used_group_id(self.pool.id());
     }
 
     fn cancel(self) -> (Cancellation, bool) {
-        (self.group.into(), true)
+        (self.pool.into(), true)
     }
 }
 
@@ -228,12 +228,12 @@ unsafe impl<U: UringProxy, O: Offset> SingleOp<U> for ReadSelect<'_, O> {
         match (expect_positive(&cqe), cqe.buffer_id()) {
             // SAFETY: we got the CQE, so the kernel is done with the buffer and
             // wrote exactly the number of bytes it returned
-            (Ok(n), Some(bid)) => Ok(unsafe { self.group.take(bid, n) }),
+            (Ok(n), Some(bid)) => Ok(unsafe { self.pool.take(bid, n) }),
             (Err(err), None) => Err(err),
             (Err(err), Some(bid)) => {
                 // SAFETY: the bid comes from this CQE, and 0 bytes are always
                 // initialized
-                drop(unsafe { self.group.take(bid, 0) });
+                drop(unsafe { self.pool.take(bid, 0) });
                 Err(err)
             }
             (Ok(_), None) => unreachable!("buffer select read completed without a buffer"),

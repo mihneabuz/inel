@@ -1,13 +1,13 @@
-use core::{cell::RefCell, task::Waker};
+use core::{cell::RefCell, ptr::NonNull, task::Waker};
 
 use rustix::{io::Errno, io_uring::IoringAsyncCancelFlags};
 
 use crate::{
     managed::{
-        SelectGroup, UringProxy,
+        SelectPool, UringProxy,
         cancellation::Cancellation,
         completion::{CompletionResult, Completions, parse_cqe},
-        group::BufGroups,
+        group::{BufGroups, FixedSlot},
         key::{Hints, Key},
         submission::{MultiOp, Op, Scratch, SingleOp},
     },
@@ -20,6 +20,8 @@ use crate::{
 /// ops install into by index, followed by `auto_direct_files` slots the kernel
 /// allocates from (e.g. for [`OpenDirect`]).
 ///
+/// The fixed buffer table has `fixed_buffers` slots, and is empty by default.
+///
 /// [`OpenDirect`]: super::OpenDirect
 #[derive(Debug, Clone)]
 pub struct UringOptions {
@@ -27,6 +29,7 @@ pub struct UringOptions {
     cq_entries: u32,
     auto_direct_files: u32,
     manual_direct_files: u32,
+    fixed_buffers: u32,
 }
 
 impl Default for UringOptions {
@@ -36,6 +39,7 @@ impl Default for UringOptions {
             cq_entries: 256,
             auto_direct_files: 1024,
             manual_direct_files: 0,
+            fixed_buffers: 0,
         }
     }
 }
@@ -71,11 +75,19 @@ impl UringOptions {
         self
     }
 
+    /// Sets the number of slots in the fixed buffer table, which registered
+    /// buffers are put in. The kernel allows at most 16384.
+    #[must_use]
+    pub const fn with_fixed_buffers(mut self, count: u32) -> Self {
+        self.fixed_buffers = count;
+        self
+    }
+
     /// Builds the [`Uring`].
     ///
     /// Fails with `EINVAL` if the direct descriptor table would have more than
-    /// `u32::MAX` slots, and with any error from setting up the ring or
-    /// registering the table.
+    /// `u32::MAX` slots or the fixed buffer table more than the kernel allows,
+    /// and with any error from setting up the ring or registering the tables.
     pub fn build(self) -> Result<Uring, Errno> {
         let direct_files = self
             .manual_direct_files
@@ -98,6 +110,10 @@ impl UringOptions {
             ring.register_file_alloc_range(self.manual_direct_files, self.auto_direct_files)?;
         }
 
+        if self.fixed_buffers > 0 {
+            ring.register_buffers_sparse(self.fixed_buffers)?;
+        }
+
         let comp = Completions::with_capacity(ring.sq_size());
 
         Ok(Uring {
@@ -107,7 +123,7 @@ impl UringOptions {
                 active: 0,
                 scratch: Scratch::default(),
                 lost_fds: LostFdList::new(),
-                groups: BufGroups::new(),
+                groups: BufGroups::new(self.fixed_buffers),
             }),
         })
     }
@@ -343,9 +359,21 @@ impl Uring {
         self.core.borrow_mut().cancel(key, handle, entry);
     }
 
-    pub(crate) fn create_buf_group(&self, count: u16, size: u32) -> Result<SelectGroup, Errno> {
+    pub(crate) fn create_select_pool(&self, count: u16, size: u32) -> Result<SelectPool, Errno> {
         let core = &mut *self.core.borrow_mut();
         core.groups.create(count, size, &core.ring)
+    }
+
+    /// # Safety
+    /// See [`BufGroups::register_fixed`].
+    pub(crate) unsafe fn register_fixed(
+        &self,
+        ptr: NonNull<u8>,
+        len: usize,
+    ) -> Result<FixedSlot, Errno> {
+        let core = &mut *self.core.borrow_mut();
+        // SAFETY: guaranteed by the caller
+        unsafe { core.groups.register_fixed(ptr, len, &core.ring) }
     }
 }
 

@@ -115,6 +115,22 @@ impl Cancellation {
         }
     }
 
+    /// A cancellation token that calls `drop(ptr, metadata)` once run.
+    ///
+    /// # Safety
+    /// Calling `drop` with `ptr` and `metadata` once must be sound.
+    pub(crate) const unsafe fn from_raw_parts(
+        ptr: *mut (),
+        metadata: usize,
+        drop: unsafe fn(*mut (), usize),
+    ) -> Self {
+        Self {
+            ptr,
+            metadata,
+            drop: Some(drop),
+        }
+    }
+
     pub fn drop_raw(self) {
         unsafe { self.drop_by_ref() };
     }

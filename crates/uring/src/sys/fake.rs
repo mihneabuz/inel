@@ -93,6 +93,10 @@ const MAX_ENTRIES: u32 = 32768;
 const POISON: u8 = 0xA5;
 /// `IORING_MAX_FIXED_FILES`
 const MAX_FIXED_FILES: u32 = 1 << 20;
+/// `IORING_MAX_REG_BUFFERS`
+const MAX_FIXED_BUFFERS: u32 = 1 << 14;
+/// The kernel's limit on the size of one fixed buffer (`SZ_1G`).
+const MAX_FIXED_BUFFER_LEN: usize = 1 << 30;
 const WAKE_TOKEN: u64 = u64::MAX;
 
 /// `IORING_NOP_INJECT_RESULT`
@@ -327,8 +331,35 @@ pub unsafe fn io_uring_register(
 ) -> Result<u32, Errno> {
     let kernel = &fd.kernel;
     match opcode {
-        // nothing can be registered yet, like the kernel when the table is empty
-        IoringRegisterOp::UnregisterBuffers => Err(Errno::NXIO),
+        IoringRegisterOp::RegisterBuffers2 => {
+            if nr_args as usize != mem::size_of::<io_uring_rsrc_register>() {
+                return Err(Errno::INVAL);
+            }
+            if arg.is_null() {
+                return Err(Errno::FAULT);
+            }
+            // SAFETY: the caller passes a valid `io_uring_rsrc_register`
+            let reg = unsafe { arg.cast::<io_uring_rsrc_register>().read() };
+            kernel.register_buffers(&reg).map(|()| 0)
+        }
+        IoringRegisterOp::RegisterBuffersUpdate => {
+            if nr_args as usize != mem::size_of::<io_uring_rsrc_update2>() {
+                return Err(Errno::INVAL);
+            }
+            if arg.is_null() {
+                return Err(Errno::FAULT);
+            }
+            // SAFETY: the caller passes a valid `io_uring_rsrc_update2`
+            let up = unsafe { arg.cast::<io_uring_rsrc_update2>().read() };
+            // SAFETY: the caller passes `up.nr` valid iovecs in `up.data`
+            unsafe { kernel.update_buffers(&up) }
+        }
+        IoringRegisterOp::UnregisterBuffers => {
+            if !arg.is_null() || nr_args != 0 {
+                return Err(Errno::INVAL);
+            }
+            kernel.unregister_buffers().map(|()| 0)
+        }
         IoringRegisterOp::RegisterFiles2 => {
             if nr_args as usize != mem::size_of::<io_uring_rsrc_register>() {
                 return Err(Errno::INVAL);
@@ -383,7 +414,7 @@ pub unsafe fn io_uring_register(
                 kernel.unregister_buf_ring(&reg).map(|()| 0)
             }
         }
-        // TODO: fixed buffers, non-sparse file tables and file updates
+        // TODO: non-sparse tables and file updates
         _ => Err(Errno::INVAL),
     }
 }
@@ -513,6 +544,16 @@ impl Resolved {
 }
 
 /// The registered direct descriptor table.
+/// A registered fixed buffer, which `*_FIXED` ops address by slot.
+#[expect(
+    dead_code,
+    reason = "read by the *_FIXED ops, which aren't supported yet"
+)]
+struct FixedBuffer {
+    base: UserPtr,
+    len: usize,
+}
+
 struct FileTable {
     slots: Vec<Option<Arc<OwnedFd>>>,
     /// `FILE_INDEX_ALLOC` picks a free slot in this range.
@@ -637,6 +678,8 @@ struct State {
     /// Registered provided buffer rings, by group id.
     buf_rings: BTreeMap<u16, BufRing>,
     files: Option<FileTable>,
+    /// The fixed buffer table, by slot, once registered.
+    buffers: Option<Vec<Option<FixedBuffer>>>,
     rng: Rng,
     shutdown: bool,
 }
@@ -764,6 +807,7 @@ impl Kernel {
                 posted: 0,
                 buf_rings: BTreeMap::new(),
                 files: None,
+                buffers: None,
                 rng: Rng::new(seed()),
                 shutdown: false,
             }),
@@ -895,6 +939,75 @@ impl Kernel {
     fn unregister_files(&self) -> Result<(), Errno> {
         // running requests keep their files until they are done
         self.lock().files.take().map(drop).ok_or(Errno::NXIO)
+    }
+
+    // ---- fixed buffers ---------------------------------------------------
+
+    fn register_buffers(&self, reg: &io_uring_rsrc_register) -> Result<(), Errno> {
+        // only sparse tables are supported yet
+        if reg.flags != IoringRsrcFlags::REGISTER_SPARSE
+            || !reg.data.ptr.is_null()
+            || !reg.tags.ptr.is_null()
+            || reg.resv2 != 0
+        {
+            return Err(Errno::INVAL);
+        }
+        if reg.nr == 0 || reg.nr > MAX_FIXED_BUFFERS {
+            return Err(Errno::INVAL);
+        }
+
+        let mut state = self.lock();
+        if state.buffers.is_some() {
+            return Err(Errno::BUSY);
+        }
+        state.buffers = Some((0..reg.nr).map(|_| None).collect());
+        Ok(())
+    }
+
+    /// Replaces the slots starting at `up.offset` with `up.nr` iovecs, where
+    /// an empty iovec (null base, 0 length) clears the slot. Returns how many
+    /// slots were updated, or the error if the first one failed.
+    ///
+    /// # Safety
+    /// `up.data` must point to `up.nr` iovecs.
+    unsafe fn update_buffers(&self, up: &io_uring_rsrc_update2) -> Result<u32, Errno> {
+        // tags aren't supported yet
+        if up.resv != 0 || up.resv2 != 0 || !up.tags.ptr.is_null() {
+            return Err(Errno::INVAL);
+        }
+
+        let mut state = self.lock();
+        let table = state.buffers.as_mut().ok_or(Errno::NXIO)?;
+        match up.offset.checked_add(up.nr) {
+            Some(end) if end as usize <= table.len() => {}
+            _ => return Err(Errno::INVAL),
+        }
+
+        let iovecs = up.data.ptr.cast::<iovec>();
+        for i in 0..up.nr {
+            // SAFETY: guaranteed by the caller
+            let iov = unsafe { iovecs.add(i as usize).read() };
+            let entry = if iov.iov_base.is_null() {
+                if iov.iov_len != 0 {
+                    return if i == 0 { Err(Errno::FAULT) } else { Ok(i) };
+                }
+                None
+            } else {
+                if iov.iov_len > MAX_FIXED_BUFFER_LEN {
+                    return if i == 0 { Err(Errno::FAULT) } else { Ok(i) };
+                }
+                Some(FixedBuffer {
+                    base: UserPtr(iov.iov_base.cast()),
+                    len: iov.iov_len,
+                })
+            };
+            table[(up.offset + i) as usize] = entry;
+        }
+        Ok(up.nr)
+    }
+
+    fn unregister_buffers(&self) -> Result<(), Errno> {
+        self.lock().buffers.take().map(drop).ok_or(Errno::NXIO)
     }
 
     // ---- submission ------------------------------------------------------

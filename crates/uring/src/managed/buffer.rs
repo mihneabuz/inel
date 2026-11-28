@@ -4,7 +4,7 @@ use core::{
     ptr::{self, NonNull},
 };
 
-use crate::managed::{UringProxy, cancellation::Cancellation};
+use crate::managed::{PoolBuf, cancellation::Cancellation};
 
 /// A buffer that can be converted to/from a raw form.
 ///
@@ -51,7 +51,7 @@ pub unsafe trait RawBuf: Sized {
     fn raw_cancel(raw: Self::Raw) -> Cancellation;
 
     /// If the buffer was registered in a ring, returns it's id, otherwise `None`.
-    fn raw_fixed_id(_raw: Self::Raw) -> Option<FixedBufId> {
+    fn raw_fixed_id(_raw: &Self::Raw) -> Option<FixedBufId> {
         None
     }
 }
@@ -85,8 +85,12 @@ unsafe impl<T> RawBuf for Box<[T]> {
 /// `Raw = ManuallyDrop<Self>` which guards aginst double dropping.
 ///
 /// Seems like this approach is sufficient for all buffer types but [`Box`].
-trait RawBufSelf: Sized {
+pub(crate) trait RawBufSelf: Sized {
     fn cancel(self) -> Cancellation;
+
+    fn fixed_id(&self) -> Option<FixedBufId> {
+        None
+    }
 }
 
 unsafe impl<T: RawBufSelf> RawBuf for T {
@@ -102,6 +106,10 @@ unsafe impl<T: RawBufSelf> RawBuf for T {
 
     fn raw_cancel(mut raw: Self::Raw) -> Cancellation {
         unsafe { ManuallyDrop::take(&mut raw).cancel() }
+    }
+
+    fn raw_fixed_id(raw: &Self::Raw) -> Option<FixedBufId> {
+        raw.fixed_id()
     }
 }
 
@@ -330,6 +338,10 @@ unsafe impl<B: RawBuf, R> RawBuf for View<B, R> {
     fn raw_cancel(raw: Self::Raw) -> Cancellation {
         B::raw_cancel(raw.raw)
     }
+
+    fn raw_fixed_id(raw: &Self::Raw) -> Option<FixedBufId> {
+        B::raw_fixed_id(&raw.raw)
+    }
 }
 
 unsafe impl<B: IoBuf, R: RangeBounds<usize>> IoBuf for View<B, R> {
@@ -400,6 +412,31 @@ impl Deref for Accumulating {
 impl DerefMut for Accumulating {
     fn deref_mut(&mut self) -> &mut Vec<u8> {
         &mut self.0
+    }
+}
+
+impl RawBufSelf for PoolBuf {
+    fn cancel(self) -> Cancellation {
+        self.into()
+    }
+}
+
+/// Writes send `[0..len)`.
+unsafe impl IoBuf for PoolBuf {
+    fn raw_buf(raw: &Self::Raw) -> (*const u8, usize) {
+        (raw.as_ptr(), raw.len())
+    }
+}
+
+/// Reads fill the whole buffer and set `len` to the number of bytes read, like
+/// a `Vec<u8>` that never grows.
+unsafe impl IoBufMut for PoolBuf {
+    fn raw_buf_mut(raw: &Self::Raw) -> (*mut u8, usize) {
+        (raw.as_ptr_mut(), raw.capacity())
+    }
+
+    unsafe fn set_init(raw: &mut Self::Raw, n: usize) {
+        unsafe { raw.set_len(n) };
     }
 }
 

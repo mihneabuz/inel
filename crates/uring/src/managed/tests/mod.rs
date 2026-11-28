@@ -2,7 +2,9 @@ mod buffer;
 mod cancellation;
 mod completion;
 mod direct;
+mod fixed;
 mod open;
+mod pool;
 mod read;
 mod select;
 mod shutdown;
@@ -65,6 +67,17 @@ impl TestRing {
             ring: Rc::new(
                 Uring::options()
                     .with_auto_direct_files(direct_files)
+                    .build()
+                    .unwrap(),
+            ),
+        }
+    }
+
+    pub fn with_fixed_buffers(fixed_buffers: u32) -> Self {
+        Self {
+            ring: Rc::new(
+                Uring::options()
+                    .with_fixed_buffers(fixed_buffers)
                     .build()
                     .unwrap(),
             ),

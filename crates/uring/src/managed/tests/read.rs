@@ -6,7 +6,7 @@ use rustix::{
 };
 
 use crate::managed::{
-    Accumulating, IoBuf, IoBufMut, Op,
+    Accumulating, IoBufExt, IoBufMut, Op,
     ops::Read,
     tests::{BadFd, Nop, TestRing, TestWaker, block_on},
 };

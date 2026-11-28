@@ -403,3 +403,65 @@ fn openat_and_pread() {
 
     drop(unsafe { <OwnedFd as rustix::fd::FromRawFd>::from_raw_fd(fd) });
 }
+
+fn iov(buf: &mut [u8]) -> iovec {
+    iovec {
+        iov_base: buf.as_mut_ptr().cast(),
+        iov_len: buf.len(),
+    }
+}
+
+const EMPTY_IOV: iovec = iovec {
+    iov_base: core::ptr::null_mut(),
+    iov_len: 0,
+};
+
+#[test]
+fn fixed_buffer_table() {
+    let ring = ring();
+    let mut a = vec![0u8; 64];
+    let mut b = vec![0u8; 64];
+
+    // nothing to update or unregister without a table
+    assert_eq!(
+        unsafe { ring.register_buffers_update(0, &[iov(&mut a)]) },
+        Err(Errno::NXIO)
+    );
+    assert_eq!(ring.unregister_buffers(), Err(Errno::NXIO));
+
+    ring.register_buffers_sparse(4).unwrap();
+    assert_eq!(ring.register_buffers_sparse(4), Err(Errno::BUSY));
+
+    assert_eq!(
+        unsafe { ring.register_buffers_update(1, &[iov(&mut a), iov(&mut b)]) },
+        Ok(2)
+    );
+    // clearing and replacing slots
+    assert_eq!(
+        unsafe { ring.register_buffers_update(1, &[EMPTY_IOV]) },
+        Ok(1)
+    );
+    assert_eq!(
+        unsafe { ring.register_buffers_update(2, &[iov(&mut a)]) },
+        Ok(1)
+    );
+
+    // past the end of the table
+    assert_eq!(
+        unsafe { ring.register_buffers_update(3, &[iov(&mut a), iov(&mut b)]) },
+        Err(Errno::INVAL)
+    );
+
+    ring.unregister_buffers().unwrap();
+    assert_eq!(ring.unregister_buffers(), Err(Errno::NXIO));
+}
+
+#[test]
+fn fixed_buffer_table_limits() {
+    let ring = ring();
+    assert_eq!(ring.register_buffers_sparse(0), Err(Errno::INVAL));
+    assert_eq!(
+        ring.register_buffers_sparse((1 << 14) + 1),
+        Err(Errno::INVAL)
+    );
+}

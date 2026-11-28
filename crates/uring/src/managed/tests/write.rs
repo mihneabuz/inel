@@ -12,7 +12,7 @@ use rustix::{
 };
 
 use crate::managed::{
-    IoBuf, Op,
+    IoBuf, IoBufExt, Op,
     ops::Write,
     tests::{BadFd, Nop, TestRing, TestWaker, block_on},
 };

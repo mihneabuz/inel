@@ -1,13 +1,14 @@
-use core::task::Waker;
+use core::{ptr::NonNull, task::Waker};
 use std::rc::Rc;
 
 use rustix::io::Errno;
 
 use crate::{
     managed::{
-        SelectGroup, Uring,
+        SelectPool, Uring,
         cancellation::Cancellation,
         completion::CompletionResult,
+        group::FixedSlot,
         key::Key,
         submission::{MultiOp, SingleOp},
     },
@@ -111,8 +112,24 @@ pub trait UringProxyExt: UringProxy {
     }
 
     /// Allocates and registers a group of `count` buffers of `size` bytes.
-    fn create_buf_group(&self, count: u16, size: u32) -> Result<SelectGroup, Errno> {
-        self.with(|uring| uring.create_buf_group(count, size))
+    fn create_select_pool(&self, count: u16, size: u32) -> Result<SelectPool, Errno> {
+        self.with(|uring| uring.create_select_pool(count, size))
+    }
+
+    /// Registers `len` bytes at `ptr` in a free slot of the fixed buffer table.
+    ///
+    /// # Safety
+    /// See [`BufGroups::register_fixed`](super::group::BufGroups::register_fixed).
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "used by the fixed pool, which isn't implemented yet"
+        )
+    )]
+    unsafe fn register_fixed(&self, ptr: NonNull<u8>, len: usize) -> Result<FixedSlot, Errno> {
+        // SAFETY: guaranteed by the caller
+        self.with(|uring| unsafe { uring.register_fixed(ptr, len) })
     }
 }
 
