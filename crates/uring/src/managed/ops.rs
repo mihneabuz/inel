@@ -207,7 +207,7 @@ impl<'a> ReadSelect<'a, At> {
 // pool, whose handle is handed over on cancel
 unsafe impl<O: Offset> Op for ReadSelect<'_, O> {
     fn prep(&mut self, sqe: &mut Sqe, hints: &mut Hints, _scratch: &Scratch) {
-        let size = self.pool.buffer_size();
+        let size = self.pool.buf_size();
         let offset = self.offset.position();
         sqe.prep_read(self.src.raw_fd(), ptr::null_mut(), size, offset);
         sqe.add_flag(self.src.flags());
@@ -216,7 +216,7 @@ unsafe impl<O: Offset> Op for ReadSelect<'_, O> {
     }
 
     fn cancel(self) -> (Cancellation, bool) {
-        (self.pool.into(), true)
+        (self.pool.into_cancel(), true)
     }
 }
 
@@ -228,7 +228,7 @@ unsafe impl<U: UringProxy, O: Offset> SingleOp<U> for ReadSelect<'_, O> {
         match (expect_positive(&cqe), cqe.buffer_id()) {
             // SAFETY: we got the CQE, so the kernel is done with the buffer and
             // wrote exactly the number of bytes it returned
-            (Ok(n), Some(bid)) => Ok(unsafe { self.pool.take(bid, n) }),
+            (Ok(n), Some(bid)) => Ok(unsafe { self.pool.take(bid, n as u32) }),
             (Err(err), None) => Err(err),
             (Err(err), Some(bid)) => {
                 // SAFETY: the bid comes from this CQE, and 0 bytes are always

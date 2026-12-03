@@ -3,7 +3,7 @@ use core::{
     ptr, slice,
 };
 use std::{
-    cell::{Cell, RefCell},
+    cell::Cell,
     num::NonZeroU16,
     ops::{Deref, DerefMut},
     ptr::NonNull,
@@ -11,12 +11,12 @@ use std::{
 };
 
 use allocator_api2::alloc::{Allocator, Global};
-use rustix::{io::Errno, io_uring::iovec, param::page_size};
+use rustix::{io::Errno, param::page_size};
 
 use crate::{
-    managed::{Cancellation, CompletionResult, UringProxy, UringProxyExt},
-    sys::{IoBufRing, IoUring},
-    utils::{BufBlock, Slab},
+    managed::{Cancellation, CompletionResult, UringProxy, UringProxyExt, uring::DeadList},
+    sys::IoBufRing,
+    utils::{BufBlock, Handle, HandleDrop, Owner, Slab},
 };
 
 /// The kernel's buffer group id. Never 0, so `Option<BufGroupId>` is as small
@@ -82,7 +82,7 @@ impl BufId {
 /// unregisters and frees the group.
 #[derive(Clone)]
 pub struct SelectPool {
-    handle: Rc<BufGroupHandle>,
+    handle: Handle<BufGroup>,
 }
 
 impl SelectPool {
@@ -101,12 +101,20 @@ impl SelectPool {
 
     /// The size of every buffer in the group, and so the most a single
     /// buffer-select read can return.
-    pub fn buffer_size(&self) -> u32 {
-        self.handle.size
+    pub fn buf_size(&self) -> u32 {
+        self.handle.buf_size()
+    }
+
+    pub fn buf_count(&self) -> u16 {
+        self.handle.buf_count()
     }
 
     pub(crate) fn id(&self) -> BufGroupId {
-        self.handle.gid
+        self.handle.id()
+    }
+
+    pub(crate) fn ring(&self) -> &IoBufRing {
+        self.handle.ring()
     }
 
     /// Takes ownership of buffer `bid`, which holds `len` bytes the kernel
@@ -117,7 +125,7 @@ impl SelectPool {
     /// be taken only once per CQE. `len` must be at most
     /// [`Self::buffer_size`], and the first `len` bytes must be initialized,
     /// i.e. `len` is the CQE's result (or 0).
-    pub(crate) unsafe fn take(self, bid: BufId, len: usize) -> SelectBuf {
+    pub(crate) unsafe fn take(self, bid: BufId, len: u32) -> SelectBuf {
         SelectBuf {
             ptr: self.handle.buf(bid),
             handle: self.handle,
@@ -125,25 +133,21 @@ impl SelectPool {
             len,
         }
     }
-}
 
-/// Keeps the group alive until the cancelled op's final CQE, since the kernel
-/// may still pick a buffer from it until then.
-impl From<SelectPool> for Cancellation {
-    fn from(group: SelectPool) -> Self {
-        group.handle.into()
+    pub(crate) fn into_cancel(self) -> Cancellation {
+        self.handle.into()
     }
 }
 
 /// A buffer picked by the kernel from a [`SelectPool`], holding the bytes it
 /// read. Dropping it returns the buffer to the group.
 pub struct SelectBuf {
-    handle: Rc<BufGroupHandle>,
+    handle: Handle<BufGroup>,
     bid: BufId,
     /// The start of the buffer, kept here so reading it doesn't go through
     /// the `Rc`.
     ptr: NonNull<u8>,
-    len: usize,
+    len: u32,
 }
 
 impl SelectBuf {
@@ -160,62 +164,40 @@ impl Deref for SelectBuf {
     fn deref(&self) -> &[u8] {
         // SAFETY: the buffer is ours until dropped, the memory stays allocated
         // while we hold the group, and its first `len` bytes were written
-        unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
+        unsafe { slice::from_raw_parts(self.ptr.as_ptr(), self.len as usize) }
     }
 }
 
 impl Drop for SelectBuf {
     fn drop(&mut self) {
-        self.handle.group.recycle(self.bid);
-    }
-}
-
-/// What every user of a group shares: [`SelectPool`]s, the ops and
-/// [`Cancellation`]s holding one, and [`SelectBuf`]s. Once the last of them is
-/// gone, no op can pick from the group anymore, so dropping it queues the
-/// group to be unregistered and freed by the ring.
-///
-/// Copies the fields ops need, so building an SQE or taking a buffer doesn't
-/// go through to the [`BufGroup`].
-struct BufGroupHandle {
-    gid: BufGroupId,
-    size: u32,
-    mem: NonNull<u8>,
-
-    group: Rc<BufGroup>,
-    dead: Rc<DeadList>,
-}
-
-impl BufGroupHandle {
-    /// The start of buffer `bid`. Same as [`BufGroup::buf`].
-    const fn buf(&self, bid: BufId) -> NonNull<u8> {
-        // SAFETY: see `BufGroup::buf`
-        unsafe { self.mem.add(bid.as_raw() as usize * self.size as usize) }
-    }
-}
-
-impl Drop for BufGroupHandle {
-    fn drop(&mut self) {
-        self.dead.add(DeadItem::SelectPool(self.gid));
+        self.handle.recycle(self.bid);
     }
 }
 
 /// One group: its buffer ring and the memory of all its buffers.
-struct BufGroup<A: Allocator = Global> {
+pub struct BufGroup<A: Allocator = Global> {
+    gid: BufGroupId,
     ring: IoBufRing,
     block: BufBlock<A>,
+    dead: Rc<DeadList>,
 }
 
 impl BufGroup {
-    fn new(count: u16, size: u32) -> Result<Self, Errno> {
-        Self::new_in(count, size, Global)
+    pub fn new(gid: BufGroupId, count: u16, size: u32, dead: &Rc<DeadList>) -> Result<Self, Errno> {
+        Self::new_in(gid, count, size, dead, Global)
     }
 }
 
 impl<A: Allocator> BufGroup<A> {
     /// Allocates the buffers and puts all of them in the ring. The ring is not
     /// registered yet.
-    fn new_in(count: u16, size: u32, alloc: A) -> Result<Self, Errno> {
+    fn new_in(
+        gid: BufGroupId,
+        count: u16,
+        size: u32,
+        dead: &Rc<DeadList>,
+        alloc: A,
+    ) -> Result<Self, Errno> {
         if count > 1 << 15 {
             return Err(Errno::INVAL);
         }
@@ -225,8 +207,10 @@ impl<A: Allocator> BufGroup<A> {
         let align = 1 << size.trailing_zeros().min(6);
 
         let group = Self {
+            gid,
             ring: IoBufRing::new(count),
             block: BufBlock::new_in(count, size, align, alloc)?,
+            dead: dead.clone(),
         };
 
         for bid in (0..count).map(BufId::from_raw) {
@@ -234,6 +218,26 @@ impl<A: Allocator> BufGroup<A> {
         }
 
         Ok(group)
+    }
+
+    pub const fn id(&self) -> BufGroupId {
+        self.gid
+    }
+
+    pub const fn ring(&self) -> &IoBufRing {
+        &self.ring
+    }
+
+    pub const fn buf_size(&self) -> u32 {
+        self.block.size()
+    }
+
+    pub const fn buf_count(&self) -> u16 {
+        self.block.count()
+    }
+
+    const fn buf(&self, bid: BufId) -> NonNull<u8> {
+        unsafe { self.block.get_unchecked(bid.as_raw()) }
     }
 
     /// Puts buffer `bid` back in the ring and makes it visible to the kernel.
@@ -251,55 +255,16 @@ impl<A: Allocator> BufGroup<A> {
     }
 }
 
-enum DeadItem {
-    SelectPool(BufGroupId),
-    FixedSlot(u16),
-}
-
-/// List of groups whose last [`BufGroupHandle`] was dropped, and fixed buffer
-/// slots whose [`FixedSlot`] was dropped.
-///
-/// Once it is in this list, we know there are no more outside users of the
-/// group or slot, so we can unregister it (and free the group's memory).
-struct DeadList {
-    queue: RefCell<Vec<DeadItem>>,
-    empty: Cell<bool>,
-}
-
-impl DeadList {
-    const fn new() -> Self {
-        Self {
-            queue: RefCell::new(Vec::new()),
-            empty: Cell::new(true),
-        }
-    }
-
-    /// Mark the group with `gid` as dead.
-    fn add(&self, item: DeadItem) {
-        self.queue.borrow_mut().push(item);
-        self.empty.set(false);
-    }
-
-    /// Calls `f` on every queued group, emptying the queue.
-    fn pop_for_each<F>(&self, mut f: F)
-    where
-        F: FnMut(DeadItem),
-    {
-        if self.empty.replace(true) {
-            return;
-        }
-
-        let mut queue = self.queue.borrow_mut();
-        for gid in queue.drain(..) {
-            f(gid)
-        }
+impl HandleDrop for BufGroup {
+    fn handle_drop(&self) {
+        self.dead.add_group_id(self.gid);
     }
 }
 
 /// A slot of the fixed buffer table, holding a registered buffer.
 ///
 /// Dropping it queues the slot to be cleared and reused, which happens on the
-/// next [`BufGroups::cleanup_dead`], so ops already submitted against it keep
+/// next time the ring cleans up its dead list, so ops already submitted against it keep
 /// working (the kernel keeps its own reference to the buffer until they
 /// complete).
 pub struct FixedSlot {
@@ -323,105 +288,78 @@ impl FixedSlot {
 
 impl Drop for FixedSlot {
     fn drop(&mut self) {
-        self.dead.add(DeadItem::FixedSlot(self.index));
+        self.dead.add_fixed_id(self.index);
     }
 }
 
 /// Registry of active buffer groups and fixed buffer slots.
 ///
-/// The groups slab is keyed by the gid, the fixed slab by the slot index, and
-/// the dead list contains the groups and slots that have no outside users
-/// anymore.
-pub struct BufGroups {
-    groups: Slab<Rc<BufGroup>>,
+/// Only does the bookkeeping: registering and unregistering with the ring is
+/// up to the [`Uring`](super::Uring), which owns every operation on the ring
+/// fd. The groups slab is keyed by the gid, the fixed slab by the slot index.
+/// The handles it gives out push themselves on the ring's [`DeadList`] when
+/// dropped, and the ring then unregisters them and calls
+/// [`Self::remove_group`] or [`Self::remove_fixed`].
+pub struct BufManager {
+    groups: Slab<Owner<BufGroup>>,
     fixed: Slab<()>,
     fixed_len: u32,
-    dead: Rc<DeadList>,
 }
 
-impl BufGroups {
+impl BufManager {
     /// `fixed_len` is the size of the (sparse) fixed buffer table registered
     /// on the ring, 0 if there is none.
-    pub fn new(fixed_len: u32) -> Self {
+    pub const fn new(fixed_len: u32) -> Self {
         Self {
             groups: Slab::new(),
             fixed: Slab::new(),
             fixed_len,
-            dead: Rc::new(DeadList::new()),
         }
     }
 
-    /// Allocates and registers a new group with `count` number of `size` buffers.
-    ///
-    /// # Panics
-    /// If there are already `u16::MAX` groups.
-    pub fn create(&mut self, count: u16, size: u32, ring: &IoUring) -> Result<SelectPool, Errno> {
+    pub fn create_select_pool(
+        &mut self,
+        count: u16,
+        size: u32,
+        dead: &Rc<DeadList>,
+    ) -> Result<SelectPool, Errno> {
         let entry = self.groups.vacant_entry();
         let gid = BufGroupId::from_slot(entry.key()).expect("cannot create more buffer groups");
-
-        let group = BufGroup::new(count, size)?;
-
-        // SAFETY: the group is only freed by `Self::cleanup_dead`, which
-        // unregisters it first
-        unsafe { ring.register_buf_ring(&group.ring, gid.as_raw(), 0)? };
-
-        let group = entry.insert(Rc::new(group)).clone();
-
-        let handle = BufGroupHandle {
-            gid,
-            size,
-            mem: group.block.as_ptr(),
-            group,
-            dead: self.dead.clone(),
-        };
+        let group = BufGroup::new(gid, count, size, dead)?;
+        let owner = entry.insert(Owner::new(group));
 
         Ok(SelectPool {
-            handle: Rc::new(handle),
+            handle: owner.new_handle(),
         })
     }
 
-    /// Registers `len` bytes at `ptr` in a free slot of the fixed buffer table.
+    /// The fixed buffer slot the next [`Self::insert_fixed`] will use.
     ///
-    /// Fails with `ENXIO` if the ring has no table, `ENOBUFS` if every slot is
-    /// taken, and with any error from the kernel (e.g. `EFAULT` for a `len`
-    /// over 1 GiB).
-    ///
-    /// # Safety
-    /// The memory must stay valid until the returned [`FixedSlot`] is dropped
-    /// and every op that used it has completed.
-    pub unsafe fn register_fixed(
-        &mut self,
-        ptr: NonNull<u8>,
-        len: usize,
-        ring: &IoUring,
-    ) -> Result<FixedSlot, Errno> {
-        // a slot dropped since the last `wait` may be reusable already
-        self.cleanup_dead(ring);
-
-        let entry = self.fixed.vacant_entry();
-        let index = entry.key();
-        if index >= self.fixed_len {
-            return Err(if self.fixed_len == 0 {
-                Errno::NXIO
-            } else {
-                Errno::NOBUFS
-            });
+    /// Fails with `ENXIO` if the ring has no table, and `ENOBUFS` if every
+    /// slot is taken.
+    pub const fn next_fixed(&mut self) -> Result<u16, Errno> {
+        let index = self.fixed.vacant_entry().key();
+        if index < self.fixed_len {
+            // the kernel allows at most 16384 slots
+            Ok(index as u16)
+        } else if self.fixed_len == 0 {
+            Err(Errno::NXIO)
+        } else {
+            Err(Errno::NOBUFS)
         }
+    }
 
-        let iov = iovec {
-            iov_base: ptr.as_ptr().cast(),
-            iov_len: len,
-        };
-        // SAFETY: guaranteed by the caller, and the slot is only cleared by
-        // `Self::cleanup_dead` after the `FixedSlot` is dropped
-        unsafe { ring.register_buffers_update(index, &[iov])? };
+    /// Marks the slot from [`Self::next_fixed`] as used, once a buffer was
+    /// registered in it.
+    pub fn insert_fixed(&mut self, index: u16, dead: &Rc<DeadList>) -> FixedSlot {
+        let entry = self.fixed.vacant_entry();
+        debug_assert_eq!(entry.key(), index.into());
         entry.insert(());
 
-        Ok(FixedSlot {
-            // the kernel allows at most 16384 slots
-            index: index as u16,
-            dead: self.dead.clone(),
-        })
+        FixedSlot {
+            index,
+            dead: dead.clone(),
+        }
     }
 
     /// Puts the buffer of a result nobody will read (its op was cancelled)
@@ -433,43 +371,21 @@ impl BufGroups {
         }
     }
 
-    /// Unregisters and frees every group whose last handle was dropped.
+    /// Removes the group `gid`, whose last handle was dropped. The group must
+    /// be kept alive until its ring is unregistered.
     ///
     /// Must not run between a cancelled op's final CQE dropping its handle and
     /// [`Self::handle_lost`] recycling that CQE's buffer.
-    pub fn cleanup_dead(&mut self, ring: &IoUring) {
-        self.dead.pop_for_each(|item| match item {
-            DeadItem::SelectPool(gid) => {
-                let group = self.groups.remove(gid.as_slot());
-                debug_assert_eq!(Rc::strong_count(&group), 1);
-
-                // SAFETY: no handle is left, so no op can pick a buffer from it
-                // and no `SelectBuf` holds one
-                let _ = unsafe { ring.unregister_buf_ring(gid.as_raw()) };
-            }
-            DeadItem::FixedSlot(index) => {
-                self.fixed.remove(index.into());
-
-                const EMPTY: iovec = iovec {
-                    iov_base: ptr::null_mut(),
-                    iov_len: 0,
-                };
-                // SAFETY: an empty entry references no memory
-                let _ = unsafe { ring.register_buffers_update(index.into(), &[EMPTY]) };
-            }
-        })
+    pub fn remove_select_pool(&mut self, gid: BufGroupId) -> BufGroup {
+        self.groups
+            .remove(gid.as_slot())
+            .into_inner()
+            .expect("removed buffer group with active handles")
     }
 
-    /// Frees every dead group, and leaks the rest: both the buffers and the
-    /// ring the kernel picks them from, since an op still in flight may hold a
-    /// handle and pick (and write) one of its buffers.
-    pub fn leak_alive(&mut self, ring: &IoUring) {
-        self.cleanup_dead(ring);
-        for group in self.groups.drain() {
-            mem::forget(group);
-        }
-        // the slots don't own their memory, and the table goes with the ring
-        self.fixed.drain().for_each(drop);
+    /// Frees the fixed buffer slot `index`, whose [`FixedSlot`] was dropped.
+    pub fn remove_fixed(&mut self, index: u16) {
+        self.fixed.remove(index.into());
     }
 }
 

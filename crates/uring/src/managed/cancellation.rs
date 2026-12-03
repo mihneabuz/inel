@@ -2,6 +2,8 @@ use core::ptr;
 
 use std::{ffi::CString, rc::Rc};
 
+use crate::utils::{Handle, HandleDrop};
+
 /// Type-erased handle for drop.
 ///
 /// Dropping a future can cancel an in flight op which the kernel has already
@@ -115,6 +117,14 @@ impl Cancellation {
         }
     }
 
+    pub const unsafe fn from_assume_handle<T: HandleDrop>(ptr: *const T) -> Self {
+        Self {
+            ptr: ptr as *mut _,
+            metadata: 0,
+            drop: Some(|ptr, _| unsafe { drop(Handle::from_raw(ptr as *const T)) }),
+        }
+    }
+
     /// A cancellation token that calls `drop(ptr, metadata)` once run.
     ///
     /// # Safety
@@ -210,5 +220,11 @@ impl From<Rc<str>> for Cancellation {
     fn from(value: Rc<str>) -> Self {
         // SAFETY: value is a valid `Rc<str>`.
         unsafe { Self::from_assume_rc_slice(Rc::into_raw(value) as *const [u8]) }
+    }
+}
+
+impl<T: HandleDrop> From<Handle<T>> for Cancellation {
+    fn from(value: Handle<T>) -> Self {
+        unsafe { Self::from_assume_handle(Handle::into_raw(value)) }
     }
 }

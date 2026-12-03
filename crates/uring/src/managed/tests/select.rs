@@ -414,7 +414,7 @@ fn cancelled_op_keeps_group_until_final_cqe() {
     drop(other);
 
     // the final CQE drops the cancellation from inside `wait`, and the group
-    // is freed at the end of it
+    // is freed before the next one is created
     ring.drain();
     let reused = SelectPool::new(1, 8, &ring).unwrap();
     assert_eq!(reused.id(), gid);

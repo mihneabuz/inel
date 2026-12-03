@@ -119,7 +119,7 @@ pub trait UringProxyExt: UringProxy {
     /// Registers `len` bytes at `ptr` in a free slot of the fixed buffer table.
     ///
     /// # Safety
-    /// See [`BufGroups::register_fixed`](super::group::BufGroups::register_fixed).
+    /// See [`Uring::register_fixed`].
     #[cfg_attr(
         not(test),
         expect(

@@ -1,13 +1,17 @@
-use core::{cell::RefCell, ptr::NonNull, task::Waker};
+use core::{cell::RefCell, ptr, ptr::NonNull, task::Waker};
+use std::{cell::Cell, rc::Rc};
 
-use rustix::{io::Errno, io_uring::IoringAsyncCancelFlags};
+use rustix::{
+    io::Errno,
+    io_uring::{IoringAsyncCancelFlags, iovec},
+};
 
 use crate::{
     managed::{
         SelectPool, UringProxy,
         cancellation::Cancellation,
         completion::{CompletionResult, Completions, parse_cqe},
-        group::{BufGroups, FixedSlot},
+        group::{BufGroupId, BufManager, FixedSlot},
         key::{Hints, Key},
         submission::{MultiOp, Op, Scratch, SingleOp},
     },
@@ -122,8 +126,8 @@ impl UringOptions {
                 comp,
                 active: 0,
                 scratch: Scratch::default(),
-                lost_fds: LostFdList::new(),
-                groups: BufGroups::new(self.fixed_buffers),
+                buffers: BufManager::new(self.fixed_buffers),
+                dead: Rc::new(DeadList::new()),
             }),
         })
     }
@@ -148,8 +152,8 @@ struct UringCore {
     comp: Completions,
     active: u32,
     scratch: Scratch,
-    lost_fds: LostFdList,
-    groups: BufGroups,
+    buffers: BufManager,
+    dead: Rc<DeadList>,
 }
 
 impl UringCore {
@@ -195,11 +199,11 @@ impl UringCore {
     fn cancel(&mut self, key: &Key, handle: Cancellation, entry: bool) {
         let pending = self.comp.cancel(key, handle, |missed| {
             if let Some(gid) = key.hints().used_group_id() {
-                self.groups.handle_lost(gid, &missed);
+                self.buffers.handle_lost(gid, &missed);
             }
 
             if key.hints().creates_any_fd() {
-                self.lost_fds.push_lost(&key.hints(), &missed);
+                self.dead.add_lost_fd(&key.hints(), &missed);
             }
         });
 
@@ -214,7 +218,7 @@ impl UringCore {
     }
 
     fn wait(&mut self) {
-        self.close_lost_fds();
+        self.clean_dead();
 
         self.ring
             .submit_and_wait(1)
@@ -233,18 +237,16 @@ impl UringCore {
 
             if !stored {
                 if let Some(gid) = key.hints().used_group_id() {
-                    self.groups.handle_lost(gid, &result);
+                    self.buffers.handle_lost(gid, &result);
                 }
 
                 if key.hints().creates_any_fd() {
-                    self.lost_fds.push_lost(&key.hints(), &result);
+                    self.dead.add_lost_fd(&key.hints(), &result);
                 }
             }
         });
 
         self.scratch.reset();
-
-        self.groups.cleanup_dead(&self.ring);
     }
 
     fn shutdown(&mut self) {
@@ -259,20 +261,107 @@ impl UringCore {
         }
     }
 
-    fn close_lost_fds(&mut self) {
-        while let Some(lost) = self.lost_fds.pop() {
-            // SAFETY: the close references no memory
-            unsafe {
-                self.prep_detached(|sqe| lost.prep_close(sqe));
-            }
+    fn clean_dead(&mut self) {
+        if self.dead.is_empty() {
+            return;
         }
+
+        self.dead.clone().drain_for_each(|item| match item {
+            Dead::SelectGroup(gid) => self.remove_select_pool(gid),
+            Dead::FixedSlot(index) => self.unregister_fixed(index),
+            // SAFETY: close references no memory
+            Dead::RawFd(fd) => unsafe {
+                self.prep_detached(|sqe| sqe.prep_close(fd));
+            },
+            // SAFETY: close references no memory
+            Dead::DirectFd(slot) => unsafe {
+                self.prep_detached(|sqe| sqe.prep_close_direct(slot));
+            },
+        });
+    }
+
+    fn create_select_pool(&mut self, count: u16, size: u32) -> Result<SelectPool, Errno> {
+        // a group dropped since the last `wait` may be reusable already
+        self.clean_dead();
+
+        let pool = self.buffers.create_select_pool(count, size, &self.dead)?;
+
+        // SAFETY: the group is only freed by `Self::remove_select_pool`, which
+        // unregisters it first
+        let res = unsafe {
+            self.ring
+                .register_buf_ring(pool.ring(), pool.id().as_raw(), 0)
+        };
+
+        if let Err(res) = res {
+            self.buffers.remove_select_pool(pool.id());
+            return Err(res);
+        }
+
+        Ok(pool)
+    }
+
+    /// Unregisters and frees the group `gid`, whose last handle was dropped.
+    fn remove_select_pool(&mut self, gid: BufGroupId) {
+        let group = self.buffers.remove_select_pool(gid);
+
+        // SAFETY: no handle is left, so no op can pick a buffer from it and no
+        // `SelectBuf` holds one
+        let _ = unsafe { self.ring.unregister_buf_ring(gid.as_raw()) };
+
+        drop(group);
+    }
+
+    /// # Safety
+    /// See [`Uring::register_fixed`].
+    unsafe fn register_fixed(&mut self, ptr: NonNull<u8>, len: usize) -> Result<FixedSlot, Errno> {
+        // a slot dropped since the last `wait` may be reusable already
+        self.clean_dead();
+
+        let index = self.buffers.next_fixed()?;
+        let iov = iovec {
+            iov_base: ptr.as_ptr().cast(),
+            iov_len: len,
+        };
+
+        // SAFETY: guaranteed by the caller, and the slot is only cleared by
+        // `Self::unregister_fixed` after the `FixedSlot` is dropped
+        unsafe { self.ring.register_buffers_update(index.into(), &[iov])? };
+
+        Ok(self.buffers.insert_fixed(index, &self.dead))
+    }
+
+    /// Clears and frees the fixed buffer slot `index`, whose [`FixedSlot`]
+    /// was dropped.
+    fn unregister_fixed(&mut self, index: u16) {
+        const EMPTY: iovec = iovec {
+            iov_base: ptr::null_mut(),
+            iov_len: 0,
+        };
+
+        // SAFETY: an empty entry references no memory
+        let _ = unsafe { self.ring.register_buffers_update(index.into(), &[EMPTY]) };
+        self.buffers.remove_fixed(index);
+    }
+
+    /// Like [`Self::clean_dead`], but closes fds synchronously, since nothing
+    /// will submit the closes anymore. Slots of the direct file and fixed
+    /// buffer tables are left, since the tables are unregistered after.
+    fn clean_dead_sync(&mut self) {
+        self.dead.clone().drain_for_each(|item| match item {
+            Dead::SelectGroup(gid) => self.remove_select_pool(gid),
+
+            // SAFETY: nothing else owns the fd
+            Dead::RawFd(fd) => unsafe { rustix::io::close(fd) },
+
+            Dead::FixedSlot(_) | Dead::DirectFd(_) => {}
+        });
     }
 }
 
 impl Drop for UringCore {
     fn drop(&mut self) {
-        self.lost_fds.close_all_sync();
-        self.groups.leak_alive(&self.ring);
+        self.clean_dead_sync();
         let _ = self.ring.unregister_buffers();
         let _ = self.ring.unregister_files();
     }
@@ -360,69 +449,98 @@ impl Uring {
     }
 
     pub(crate) fn create_select_pool(&self, count: u16, size: u32) -> Result<SelectPool, Errno> {
-        let core = &mut *self.core.borrow_mut();
-        core.groups.create(count, size, &core.ring)
+        self.core.borrow_mut().create_select_pool(count, size)
     }
 
+    /// Registers `len` bytes at `ptr` in a free slot of the fixed buffer table.
+    ///
+    /// Fails with `ENXIO` if the ring has no table, `ENOBUFS` if every slot is
+    /// taken, and with any error from the kernel (e.g. `EFAULT` for a `len`
+    /// over 1 GiB).
+    ///
     /// # Safety
-    /// See [`BufGroups::register_fixed`].
+    /// The memory must stay valid until the returned [`FixedSlot`] is dropped
+    /// and every op that used it has completed.
     pub(crate) unsafe fn register_fixed(
         &self,
         ptr: NonNull<u8>,
         len: usize,
     ) -> Result<FixedSlot, Errno> {
-        let core = &mut *self.core.borrow_mut();
         // SAFETY: guaranteed by the caller
-        unsafe { core.groups.register_fixed(ptr, len, &core.ring) }
+        unsafe { self.core.borrow_mut().register_fixed(ptr, len) }
     }
 }
 
-enum LostFd {
-    Raw(i32),
-    Direct(u32),
+enum Dead {
+    SelectGroup(BufGroupId),
+    FixedSlot(u16),
+    RawFd(i32),
+    DirectFd(u32),
 }
 
-impl LostFd {
-    const fn prep_close(&self, sqe: &mut Sqe) {
-        match *self {
-            Self::Raw(fd) => sqe.prep_close(fd),
-            Self::Direct(fd) => sqe.prep_close_direct(fd),
+/// Resources with no users left, to be released by the ring the next time it
+/// can: groups whose last `BufGroupHandle` was dropped, fixed buffer slots
+/// whose [`FixedSlot`] was dropped, and fds created by ops whose result was
+/// lost.
+///
+/// It is filled from `Drop` impls, which can't reach the ring (that would
+/// re-enter the [`UringCore`]), so releasing is deferred to
+/// [`UringCore::clean_dead`].
+pub struct DeadList {
+    queue: RefCell<Vec<Dead>>,
+    empty: Cell<bool>,
+}
+
+impl DeadList {
+    const fn new() -> Self {
+        Self {
+            queue: RefCell::new(Vec::new()),
+            empty: Cell::new(true),
         }
     }
-}
 
-struct LostFdList {
-    list: Vec<LostFd>,
-}
-
-impl LostFdList {
-    const fn new() -> Self {
-        Self { list: Vec::new() }
+    fn add(&self, item: Dead) {
+        self.queue.borrow_mut().push(item);
+        self.empty.set(false);
     }
 
-    #[cold]
-    fn push_lost(&mut self, hints: &Hints, result: &CompletionResult) {
+    fn add_lost_fd(&self, hints: &Hints, result: &CompletionResult) {
         let raw = result.result();
         if raw < 0 {
             return;
         }
 
         if hints.creates_raw_fd() {
-            self.list.push(LostFd::Raw(raw));
+            self.add(Dead::RawFd(raw));
         } else if hints.creates_direct_fd() {
-            self.list.push(LostFd::Direct(raw as u32))
+            self.add(Dead::DirectFd(raw as u32));
         }
     }
 
-    fn pop(&mut self) -> Option<LostFd> {
-        self.list.pop()
+    pub(super) fn add_group_id(&self, gid: BufGroupId) {
+        self.add(Dead::SelectGroup(gid))
     }
 
-    fn close_all_sync(&mut self) {
-        for lost in self.list.drain(..) {
-            if let LostFd::Raw(fd) = lost {
-                unsafe { rustix::io::close(fd) };
-            }
+    pub(super) fn add_fixed_id(&self, id: u16) {
+        self.add(Dead::FixedSlot(id))
+    }
+
+    const fn is_empty(&self) -> bool {
+        self.empty.get()
+    }
+
+    /// Calls `f` on every queued item, emptying the queue.
+    ///
+    /// `f` must not add items, since the queue is borrowed while it runs.
+    #[cold]
+    fn drain_for_each<F>(&self, mut f: F)
+    where
+        F: FnMut(Dead),
+    {
+        for gid in self.queue.borrow_mut().drain(..) {
+            f(gid)
         }
+
+        self.empty.set(true);
     }
 }
