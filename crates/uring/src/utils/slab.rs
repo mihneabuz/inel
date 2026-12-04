@@ -210,14 +210,6 @@ impl<T, A: Allocator> Slab<T, A> {
             Entry::Vacant(_) => None,
         }
     }
-
-    pub fn drain(&mut self) -> impl Iterator<Item = T> + '_ {
-        self.free = 0;
-        self.slots.drain(..).filter_map(|entry| match entry {
-            Entry::Occupied(value) => Some(value),
-            Entry::Vacant(_) => None,
-        })
-    }
 }
 
 pub struct VacantEntry<'a, T, A: Allocator = Global> {

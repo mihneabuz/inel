@@ -85,7 +85,7 @@ unsafe impl<T> RawBuf for Box<[T]> {
 /// `Raw = ManuallyDrop<Self>` which guards aginst double dropping.
 ///
 /// Seems like this approach is sufficient for all buffer types but [`Box`].
-pub(crate) trait RawBufSelf: Sized {
+trait RawBufSelf: Sized {
     fn cancel(self) -> Cancellation;
 
     fn fixed_id(&self) -> Option<FixedBufId> {

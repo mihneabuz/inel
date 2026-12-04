@@ -8,14 +8,8 @@ use rustix::{
 
 use crate::{
     managed::{
-        SelectPool, UringProxy,
-        cancellation::Cancellation,
-        completion::{CompletionResult, Completions, parse_cqe},
-        group::{BufGroupId, BufManager, FixedSlot},
-        key::{Hints, Key},
-        submission::{MultiOp, Op, Scratch, SingleOp},
-    },
-    sys::{IoUring, Sqe},
+        SelectPool, UringProxy, cancellation::Cancellation, completion::{CompletionResult, Completions, parse_cqe}, group::{BufGroupId, BufManager, FixedBufId, FixedSlot}, key::{Hints, Key}, submission::{MultiOp, Op, Scratch, SingleOp},
+    }, sys::{IoUring, Sqe},
 };
 
 /// Configuration for a [`Uring`], created with [`Uring::options`].
@@ -281,35 +275,13 @@ impl UringCore {
     }
 
     fn create_select_pool(&mut self, count: u16, size: u32) -> Result<SelectPool, Errno> {
-        // a group dropped since the last `wait` may be reusable already
         self.clean_dead();
-
-        let pool = self.buffers.create_select_pool(count, size, &self.dead)?;
-
-        // SAFETY: the group is only freed by `Self::remove_select_pool`, which
-        // unregisters it first
-        let res = unsafe {
-            self.ring
-                .register_buf_ring(pool.ring(), pool.id().as_raw(), 0)
-        };
-
-        if let Err(res) = res {
-            self.buffers.remove_select_pool(pool.id());
-            return Err(res);
-        }
-
-        Ok(pool)
+        self.buffers
+            .create_select_pool(count, size, &self.ring, &self.dead)
     }
 
-    /// Unregisters and frees the group `gid`, whose last handle was dropped.
     fn remove_select_pool(&mut self, gid: BufGroupId) {
-        let group = self.buffers.remove_select_pool(gid);
-
-        // SAFETY: no handle is left, so no op can pick a buffer from it and no
-        // `SelectBuf` holds one
-        let _ = unsafe { self.ring.unregister_buf_ring(gid.as_raw()) };
-
-        drop(group);
+        self.buffers.remove_select_pool(gid, &self.ring)
     }
 
     /// # Safety
@@ -473,7 +445,7 @@ impl Uring {
 
 enum Dead {
     SelectGroup(BufGroupId),
-    FixedSlot(u16),
+    FixedSlot(FixedBufId),
     RawFd(i32),
     DirectFd(u32),
 }
@@ -521,7 +493,7 @@ impl DeadList {
         self.add(Dead::SelectGroup(gid))
     }
 
-    pub(super) fn add_fixed_id(&self, id: u16) {
+    pub(super) fn add_fixed_id(&self, id: FixedBufId) {
         self.add(Dead::FixedSlot(id))
     }
 

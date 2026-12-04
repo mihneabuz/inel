@@ -7,6 +7,7 @@ mod key;
 mod ops;
 mod proxy;
 mod submission;
+mod types;
 
 mod uring;
 
