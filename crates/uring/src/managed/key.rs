@@ -1,4 +1,4 @@
-use crate::managed::group::BufGroupId;
+use std::num::NonZeroU16;
 
 const SLOT_MASK: u64 = u32::MAX as u64;
 
@@ -101,16 +101,16 @@ impl Hints {
         self.0 & CREATES_DIRECT_FD_FLAG != 0
     }
 
-    pub const fn set_used_group_id(&mut self, gid: BufGroupId) {
-        self.0 |= (gid.as_raw() as u64) << BUF_GROUP_OFFSET;
+    pub const fn set_used_group_id(&mut self, gid: NonZeroU16) {
+        self.0 |= (gid.get() as u64) << BUF_GROUP_OFFSET;
     }
 
-    pub const fn used_group_id(&self) -> Option<BufGroupId> {
+    pub const fn used_group_id(&self) -> Option<NonZeroU16> {
         if self.0 & BUF_GROUP_ID_MASK == 0 {
             None
         } else {
             let raw = (self.0 & BUF_GROUP_ID_MASK) >> BUF_GROUP_OFFSET;
-            BufGroupId::from_raw(raw as u16)
+            NonZeroU16::new(raw as u16)
         }
     }
 }

@@ -1,15 +1,18 @@
-use core::{cell::RefCell, ptr, ptr::NonNull, task::Waker};
-use std::{cell::Cell, rc::Rc};
+use core::{cell::RefCell, ptr::NonNull, task::Waker};
+use std::{cell::Cell, num::NonZeroU16, rc::Rc};
 
-use rustix::{
-    io::Errno,
-    io_uring::{IoringAsyncCancelFlags, iovec},
-};
+use rustix::{io::Errno, io_uring::IoringAsyncCancelFlags};
 
 use crate::{
     managed::{
-        SelectPool, UringProxy, cancellation::Cancellation, completion::{CompletionResult, Completions, parse_cqe}, group::{BufGroupId, BufManager, FixedBufId, FixedSlot}, key::{Hints, Key}, submission::{MultiOp, Op, Scratch, SingleOp},
-    }, sys::{IoUring, Sqe},
+        SelectPool, UringProxy,
+        cancellation::Cancellation,
+        completion::{CompletionResult, Completions, parse_cqe},
+        group::{BufManager, FixedSlot},
+        key::{Hints, Key},
+        submission::{MultiOp, Op, Scratch, SingleOp},
+    },
+    sys::{IoUring, Sqe},
 };
 
 /// Configuration for a [`Uring`], created with [`Uring::options`].
@@ -280,40 +283,24 @@ impl UringCore {
             .create_select_pool(count, size, &self.ring, &self.dead)
     }
 
-    fn remove_select_pool(&mut self, gid: BufGroupId) {
+    fn remove_select_pool(&mut self, gid: NonZeroU16) {
         self.buffers.remove_select_pool(gid, &self.ring)
     }
 
     /// # Safety
     /// See [`Uring::register_fixed`].
     unsafe fn register_fixed(&mut self, ptr: NonNull<u8>, len: usize) -> Result<FixedSlot, Errno> {
-        // a slot dropped since the last `wait` may be reusable already
         self.clean_dead();
-
-        let index = self.buffers.next_fixed()?;
-        let iov = iovec {
-            iov_base: ptr.as_ptr().cast(),
-            iov_len: len,
-        };
-
-        // SAFETY: guaranteed by the caller, and the slot is only cleared by
-        // `Self::unregister_fixed` after the `FixedSlot` is dropped
-        unsafe { self.ring.register_buffers_update(index.into(), &[iov])? };
-
-        Ok(self.buffers.insert_fixed(index, &self.dead))
+        unsafe {
+            self.buffers
+                .register_fixed(ptr, len, &self.ring, &self.dead)
+        }
     }
 
     /// Clears and frees the fixed buffer slot `index`, whose [`FixedSlot`]
     /// was dropped.
     fn unregister_fixed(&mut self, index: u16) {
-        const EMPTY: iovec = iovec {
-            iov_base: ptr::null_mut(),
-            iov_len: 0,
-        };
-
-        // SAFETY: an empty entry references no memory
-        let _ = unsafe { self.ring.register_buffers_update(index.into(), &[EMPTY]) };
-        self.buffers.remove_fixed(index);
+        self.buffers.unregister_fixed(index, &self.ring);
     }
 
     /// Like [`Self::clean_dead`], but closes fds synchronously, since nothing
@@ -444,8 +431,8 @@ impl Uring {
 }
 
 enum Dead {
-    SelectGroup(BufGroupId),
-    FixedSlot(FixedBufId),
+    SelectGroup(NonZeroU16),
+    FixedSlot(u16),
     RawFd(i32),
     DirectFd(u32),
 }
@@ -489,12 +476,12 @@ impl DeadList {
         }
     }
 
-    pub(super) fn add_group_id(&self, gid: BufGroupId) {
+    pub(super) fn add_group_id(&self, gid: NonZeroU16) {
         self.add(Dead::SelectGroup(gid))
     }
 
-    pub(super) fn add_fixed_id(&self, id: FixedBufId) {
-        self.add(Dead::FixedSlot(id))
+    pub(super) fn add_fixed_slot(&self, slot: u16) {
+        self.add(Dead::FixedSlot(slot))
     }
 
     const fn is_empty(&self) -> bool {

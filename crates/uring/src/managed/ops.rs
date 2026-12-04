@@ -211,8 +211,8 @@ unsafe impl<O: Offset> Op for ReadSelect<'_, O> {
         let offset = self.offset.position();
         sqe.prep_read(self.src.raw_fd(), ptr::null_mut(), size, offset);
         sqe.add_flag(self.src.flags());
-        sqe.buffer_select(self.pool.id().as_raw());
-        hints.set_used_group_id(self.pool.id());
+        sqe.buffer_select(self.pool.gid().get());
+        hints.set_used_group_id(self.pool.gid());
     }
 
     fn cancel(self) -> (Cancellation, bool) {

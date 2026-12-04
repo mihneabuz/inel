@@ -26,7 +26,7 @@ impl Slots {
         if self.next >= self.max {
             return None;
         }
-        
+
         let next = self.next;
         self.next += 1;
         Some(next)

@@ -51,12 +51,10 @@ pub unsafe trait RawBuf: Sized {
     fn raw_cancel(raw: Self::Raw) -> Cancellation;
 
     /// If the buffer was registered in a ring, returns it's id, otherwise `None`.
-    fn raw_fixed_id(_raw: &Self::Raw) -> Option<FixedBufId> {
+    fn raw_fixed_slot(_raw: &Self::Raw) -> Option<u16> {
         None
     }
 }
-
-type FixedBufId = u16;
 
 /// [`Box`] has strict ownership of it's allocation, so we need to convert it
 /// to a [`NonNull`] before we can run any ops with it.
@@ -88,7 +86,7 @@ unsafe impl<T> RawBuf for Box<[T]> {
 trait RawBufSelf: Sized {
     fn cancel(self) -> Cancellation;
 
-    fn fixed_id(&self) -> Option<FixedBufId> {
+    fn fixed_slot(&self) -> Option<u16> {
         None
     }
 }
@@ -108,8 +106,8 @@ unsafe impl<T: RawBufSelf> RawBuf for T {
         unsafe { ManuallyDrop::take(&mut raw).cancel() }
     }
 
-    fn raw_fixed_id(raw: &Self::Raw) -> Option<FixedBufId> {
-        raw.fixed_id()
+    fn raw_fixed_slot(raw: &Self::Raw) -> Option<u16> {
+        raw.fixed_slot()
     }
 }
 
@@ -339,8 +337,8 @@ unsafe impl<B: RawBuf, R> RawBuf for View<B, R> {
         B::raw_cancel(raw.raw)
     }
 
-    fn raw_fixed_id(raw: &Self::Raw) -> Option<FixedBufId> {
-        B::raw_fixed_id(&raw.raw)
+    fn raw_fixed_slot(raw: &Self::Raw) -> Option<u16> {
+        B::raw_fixed_slot(&raw.raw)
     }
 }
 

@@ -3,7 +3,7 @@ use core::task::Waker;
 use rustix::io_uring::*;
 
 use crate::{
-    managed::{cancellation::Cancellation, group::BufId, key::Key},
+    managed::{cancellation::Cancellation, key::Key},
     sys::Cqe,
     utils::{Deque, UnsafeSlab},
 };
@@ -48,11 +48,10 @@ impl CompletionResult {
     }
 
     /// Returns the buffer id associated with this completion.
-    pub fn buffer_id(&self) -> Option<BufId> {
+    pub fn buffer_id(&self) -> Option<u16> {
         self.flags
             .contains(IoringCqeFlags::BUFFER)
             .then_some((self.flags.bits() >> IORING_CQE_BUFFER_SHIFT) as u16)
-            .map(BufId::from_raw)
     }
 
     #[cfg(test)]
