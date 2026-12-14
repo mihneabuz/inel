@@ -1,0 +1,22 @@
+[package]
+name = "uring"
+version = "0.1.0"
+edition = "2024"
+description = "Internal io_uring bindings and managed ops for inel, which provides the full async runtime. Not meant to be used directly."
+license.workspace = true
+repository.workspace = true
+keywords = ["io-uring", "async", "linux", "io"]
+categories = ["asynchronous", "os::linux-apis"]
+
+[dependencies]
+allocator-api2 = { workspace = true }
+futures = { workspace = true }
+rustix = { workspace = true }
+bumpalo = "3.20.4"
+
+[dev-dependencies]
+rustix = { workspace = true, features = ["pipe"] }
+tracing-subscriber = "0.3.23"
+
+[lints]
+workspace = true
