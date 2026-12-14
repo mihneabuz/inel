@@ -49,7 +49,8 @@ fn read_box_waits_for_data() {
 #[test]
 fn read_box_bad_fd() {
     let ring = TestRing::new();
-    let fut = pin!(Read::new(&BadFd, boxed(16)).run_on(ring.clone()));
+    let bad = BadFd::on(&ring);
+    let fut = pin!(Read::new(&bad, boxed(16)).run_on(ring.clone()));
     let (_, res) = block_on(&ring, fut);
 
     assert_eq!(res, Err(Errno::BADF));
@@ -58,8 +59,9 @@ fn read_box_bad_fd() {
 #[test]
 fn read_vec_error_keeps_contents() {
     let ring = TestRing::new();
+    let bad = BadFd::on(&ring);
 
-    let fut = pin!(Read::new(&BadFd, b"keep".to_vec()).run_on(ring.clone()));
+    let fut = pin!(Read::new(&bad, b"keep".to_vec()).run_on(ring.clone()));
     let (buf, res) = block_on(&ring, fut);
 
     assert_eq!(res, Err(Errno::BADF));

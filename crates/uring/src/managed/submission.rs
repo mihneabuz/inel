@@ -11,7 +11,7 @@ use bumpalo::Bump;
 
 use crate::{
     managed::{
-        UringProxy, UringProxyExt,
+        UringId, UringProxy, UringProxyExt,
         cancellation::Cancellation,
         completion::CompletionResult,
         key::{Hints, Key},
@@ -100,13 +100,48 @@ pub unsafe trait Op {
         (Cancellation::empty(), true)
     }
 
+    /// Whether the ring-bound resources of the op (direct descriptors, buffer groups)
+    /// all belong to the ring with `id`. Only checked in debug builds, when the op is
+    /// submitted.
+    ///
+    /// The default returns `true`, which is only correct for ops that hold no such
+    /// resources.
+    fn matches(&self, _uid: UringId) -> bool {
+        true
+    }
+
+    /// Wrap the op in a [`Submission`] that runs it on `uring`.
     fn run_on<U: UringProxy>(self, uring: U) -> Submission<Self, U>
+    where
+        Self: Sized + AnyRing,
+    {
+        // SAFETY: the op is memory safe to run on any ring
+        unsafe { self.run_on_unchecked(uring) }
+    }
+
+    /// Like [`Self::run_on`], for ops that hold resources of a specific ring.
+    ///
+    /// # Safety
+    /// [`Self::matches`] must hold for `uring`, unless the op implements [`AnyRing`].
+    unsafe fn run_on_unchecked<U: UringProxy>(self, uring: U) -> Submission<Self, U>
     where
         Self: Sized,
     {
         Submission::new(self, uring)
     }
 }
+
+/// An op that is memory safe to run on any ring, so it can use [`Op::run_on`].
+///
+/// Running it on a ring its resources don't belong to may still fail, or do something
+/// unexpected (a direct descriptor names whatever is in that slot of the other ring),
+/// but doesn't break memory safety. Ops for which it would, like those selecting a
+/// buffer from a group (the buffer id would be looked up in the wrong group's memory),
+/// must not implement it, and need [`Op::run_on_unchecked`].
+///
+/// # Safety
+/// Running the op on a ring for which [`Op::matches`] doesn't hold must be memory safe.
+pub unsafe trait AnyRing: Op {}
 
 /// An op that completes with a single result.
 ///
@@ -172,8 +207,9 @@ enum SubmissionState {
 /// When driving an `O: SingleOp`, it implements [`Future`].
 /// When driving an `O: MultiOp`, it implements [`Stream`].
 ///
-/// It is created with [`Op::run_on`]. Constructing it does not submit the op to the
-/// ring - as with other futures, it must be polled before it does any work.
+/// It is created with [`Op::run_on`] (or [`Op::run_on_unchecked`]). Constructing it
+/// does not submit the op to the ring - as with other futures, it must be polled before
+/// it does any work.
 ///
 /// Polling it drives the state machine, by submitting the op and checking for results
 /// in the ring. Dropping it while it still has an entry submitted to the ring will

@@ -7,7 +7,7 @@ use rustix::{io::Errno, pipe};
 
 use crate::managed::{
     Op, Read, ReadSelect, SelectPool, UringProxy,
-    tests::{Nop, TestRing, TestWaker, block_on},
+    tests::{Nop, TestRing, TestWaker, block_on, run_own},
 };
 
 const ECANCELED: i32 = -Errno::CANCELED.raw_os_error();
@@ -70,7 +70,7 @@ fn frees_groups_after_shutdown() {
     let group = SelectPool::new(2, 8, &ring).unwrap();
     let (rx, _tx) = pipe::pipe().unwrap();
     {
-        let mut fut = pin!(ReadSelect::new(&rx, &group).run_on(ring.clone()));
+        let mut fut = pin!(run_own(ReadSelect::new(&rx, &group), &ring));
         submit(fut.as_mut());
     }
     drop(group);
@@ -85,7 +85,7 @@ fn drop_without_shutdown_leaks_groups_in_use() {
     let group = SelectPool::new(2, 8, &ring).unwrap();
     let (rx, _tx) = pipe::pipe().unwrap();
     {
-        let mut fut = pin!(ReadSelect::new(&rx, &group).run_on(ring.clone()));
+        let mut fut = pin!(run_own(ReadSelect::new(&rx, &group), &ring));
         submit(fut.as_mut());
     }
     drop(group);

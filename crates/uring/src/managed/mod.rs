@@ -24,8 +24,8 @@ pub use ops::{
 };
 pub use proxy::UringProxy;
 pub(crate) use proxy::UringProxyExt;
-pub use submission::{MultiOp, Op, SingleOp, Submission};
-pub use uring::{Uring, UringOptions};
+pub use submission::{AnyRing, MultiOp, Op, SingleOp, Submission};
+pub use uring::{Uring, UringId, UringOptions};
 
 #[cfg(test)]
 mod tests;

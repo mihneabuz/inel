@@ -9,12 +9,12 @@ use rustix::{
 
 use crate::{
     managed::{
-        DirectFd, IoSrc, RawSrc, SelectBuf, SelectPool, UringFd, UringProxy,
+        DirectFd, IoSrc, RawSrc, SelectBuf, SelectPool, UringFd, UringId, UringProxy,
         buffer::{InFlight, IoBuf, IoBufFixed, IoBufMut},
         cancellation::Cancellation,
         completion::CompletionResult,
         key::Hints,
-        submission::{MultiOp, Op, Scratch, SingleOp},
+        submission::{AnyRing, MultiOp, Op, Scratch, SingleOp},
     },
     sys::{FILE_INDEX_ALLOC, Sqe},
 };
@@ -99,7 +99,15 @@ unsafe impl<B: IoBufMut, O: Offset> Op for Read<'_, B, O> {
     fn cancel(self) -> (Cancellation, bool) {
         (self.buf.into_cancel(), true)
     }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
 }
+
+// SAFETY: the only ring-bound resource is the source, and a direct descriptor
+// of another ring just names a different file
+unsafe impl<B: IoBufMut, O: Offset> AnyRing for Read<'_, B, O> {}
 
 // SAFETY: a plain read, one CQE
 unsafe impl<U: UringProxy, B: IoBufMut, O: Offset> SingleOp<U> for Read<'_, B, O> {
@@ -155,7 +163,15 @@ unsafe impl<B: IoBuf, O: Offset> Op for Write<'_, B, O> {
     fn cancel(self) -> (Cancellation, bool) {
         (self.buf.into_cancel(), true)
     }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
 }
+
+// SAFETY: the only ring-bound resource is the source, and a direct descriptor
+// of another ring just names a different file
+unsafe impl<B: IoBuf, O: Offset> AnyRing for Write<'_, B, O> {}
 
 // SAFETY: a plain write, one CQE
 unsafe impl<U: UringProxy, B: IoBuf, O: Offset> SingleOp<U> for Write<'_, B, O> {
@@ -210,7 +226,16 @@ unsafe impl<B: IoBufFixed + IoBufMut, O: Offset> Op for ReadFixed<'_, B, O> {
     fn cancel(self) -> (Cancellation, bool) {
         (self.buf.into_cancel(), true)
     }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
 }
+
+// SAFETY: a direct descriptor of another ring just names a different file, and
+// the kernel fails the op with `EFAULT` unless the buffer lies within the one
+// registered at its index in the ring it runs on
+unsafe impl<B: IoBufFixed + IoBufMut, O: Offset> AnyRing for ReadFixed<'_, B, O> {}
 
 // SAFETY: a plain read, one CQE
 unsafe impl<U: UringProxy, B: IoBufFixed + IoBufMut, O: Offset> SingleOp<U>
@@ -271,7 +296,16 @@ unsafe impl<B: IoBufFixed + IoBuf, O: Offset> Op for WriteFixed<'_, B, O> {
     fn cancel(self) -> (Cancellation, bool) {
         (self.buf.into_cancel(), true)
     }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
 }
+
+// SAFETY: a direct descriptor of another ring just names a different file, and
+// the kernel fails the op with `EFAULT` unless the buffer lies within the one
+// registered at its index in the ring it runs on
+unsafe impl<B: IoBufFixed + IoBuf, O: Offset> AnyRing for WriteFixed<'_, B, O> {}
 
 // SAFETY: a plain write, one CQE
 unsafe impl<U: UringProxy, B: IoBufFixed + IoBuf, O: Offset> SingleOp<U> for WriteFixed<'_, B, O> {
@@ -293,6 +327,10 @@ unsafe impl<U: UringProxy, B: IoBufFixed + IoBuf, O: Offset> SingleOp<U> for Wri
 ///
 /// Fails with `ENOBUFS` if the pool has no free buffer at that point; on
 /// pollable fds nothing was read then, so the read can simply be retried.
+///
+/// Doesn't implement [`AnyRing`], since on another ring the picked buffer id
+/// would be looked up in the wrong group, so it has to be run with
+/// [`Op::run_on_unchecked`], on the ring the pool was created on.
 pub struct ReadSelect<'a, O: Offset = Current> {
     src: RawSrc<'a>,
     pool: SelectPool,
@@ -334,6 +372,10 @@ unsafe impl<O: Offset> Op for ReadSelect<'_, O> {
     fn cancel(self) -> (Cancellation, bool) {
         (self.pool.into_cancel(), true)
     }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid) && self.pool.matches(uid)
+    }
 }
 
 // SAFETY: a plain (not multishot) read, one CQE
@@ -365,7 +407,8 @@ unsafe impl<U: UringProxy, O: Offset> SingleOp<U> for ReadSelect<'_, O> {
 /// is an error too (`ENOBUFS`), after which a new read has to be submitted.
 ///
 /// Holds its own handle to the pool, like [`ReadSelect`]. Buffers read but not
-/// taken out when the stream is dropped go back to the pool.
+/// taken out when the stream is dropped go back to the pool. Also like
+/// [`ReadSelect`], it has to be run with [`Op::run_on_unchecked`].
 pub struct ReadSelectMulti<'a> {
     src: RawSrc<'a>,
     pool: SelectPool,
@@ -397,6 +440,10 @@ unsafe impl Op for ReadSelectMulti<'_> {
 
     fn cancel(self) -> (Cancellation, bool) {
         (self.pool.into_cancel(), true)
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid) && self.pool.matches(uid)
     }
 }
 
@@ -453,6 +500,9 @@ unsafe impl Op for Open<'_> {
     }
 }
 
+// SAFETY: holds no ring-bound resources
+unsafe impl AnyRing for Open<'_> {}
+
 // SAFETY: a plain open, one CQE
 unsafe impl<U: UringProxy> SingleOp<U> for Open<'_> {
     type Output = Result<UringFd<U>, Errno>;
@@ -499,6 +549,9 @@ unsafe impl Op for OpenDirect<'_> {
         hints.set_creates_direct_fd();
     }
 }
+
+// SAFETY: holds no ring-bound resources
+unsafe impl AnyRing for OpenDirect<'_> {}
 
 // SAFETY: a plain open, one CQE
 unsafe impl<U: UringProxy> SingleOp<U> for OpenDirect<'_> {

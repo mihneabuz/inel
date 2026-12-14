@@ -82,7 +82,8 @@ fn write_view_clamps_past_end() {
 #[test]
 fn write_bad_fd() {
     let ring = TestRing::new();
-    let fut = pin!(Write::new(&BadFd, b"keep".to_vec()).run_on(ring.clone()));
+    let bad = BadFd::on(&ring);
+    let fut = pin!(Write::new(&bad, b"keep".to_vec()).run_on(ring.clone()));
     let (buf, res) = block_on(&ring, fut);
 
     assert_eq!(res, Err(Errno::BADF));

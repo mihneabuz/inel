@@ -5,7 +5,7 @@ use rustix::{
     io_uring::IoringSqeFlags,
 };
 
-use crate::managed::UringProxy;
+use crate::managed::{UringId, UringProxy};
 
 /// A source descriptor for an op.
 ///
@@ -13,20 +13,29 @@ use crate::managed::UringProxy;
 /// The lifetime ensures that the descriptor cannot be dropped and closed while
 /// we hold a reference to it.
 ///
-/// The direct slot variant does not carry the owning ring, meaning it is the
-/// responsability of the user to ensure that such a variant is only used for
-/// ops on the same ring.
+/// The direct slot variant is only meaningful to the ring owning the slot, which
+/// it identifies with a [`UringId`] so that debug builds can check that it is only
+/// used in ops on that ring.
 #[derive(Debug, Clone)]
 pub enum RawSrc<'a> {
     Global(BorrowedFd<'a>),
-    Direct(u32, PhantomData<&'a ()>),
+    Direct(u32, UringId, PhantomData<&'a ()>),
 }
 
 impl RawSrc<'_> {
     pub(crate) fn raw_fd(&self) -> RawFd {
         match self {
             RawSrc::Global(fd) => fd.as_raw_fd(),
-            RawSrc::Direct(slot, _) => *slot as RawFd,
+            RawSrc::Direct(slot, ..) => *slot as RawFd,
+        }
+    }
+
+    /// Whether the descriptor can be used in ops on the ring with `id`: always for
+    /// a global fd, only for a slot of its own table for a direct one.
+    pub fn matches(&self, uid: UringId) -> bool {
+        match self {
+            RawSrc::Global(..) => true,
+            RawSrc::Direct(_, own, _) => *own == uid,
         }
     }
 
@@ -147,6 +156,6 @@ impl<U: UringProxy> Drop for DirectFd<U> {
 
 impl<U: UringProxy> IoSrc for DirectFd<U> {
     fn raw_src(&self) -> RawSrc<'_> {
-        RawSrc::Direct(self.index(), PhantomData)
+        RawSrc::Direct(self.index(), UringId::of(&self.uring), PhantomData)
     }
 }

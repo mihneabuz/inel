@@ -1,5 +1,10 @@
 use core::{cell::RefCell, task::Waker};
 use std::{cell::Cell, num::NonZeroU16, rc::Rc};
+#[cfg(debug_assertions)]
+use std::{
+    num::NonZeroU32,
+    sync::atomic::{AtomicU32, Ordering},
+};
 
 use rustix::{io::Errno, io_uring::IoringAsyncCancelFlags};
 
@@ -119,6 +124,7 @@ impl UringOptions {
         let comp = Completions::with_capacity(ring.sq_size());
 
         Ok(Uring {
+            uid: UringId::new(),
             ring,
             comp,
             active: 0,
@@ -126,6 +132,47 @@ impl UringOptions {
             buffers: BufManager::new(self.fixed_buffers),
             dead: Rc::new(DeadList::new()),
         })
+    }
+}
+
+#[cfg(debug_assertions)]
+static URING_ID_COUNTER: AtomicU32 = AtomicU32::new(1);
+
+/// Identifies a [`Uring`], to check in debug builds that ops only use resources (like
+/// direct descriptors) of the ring they run on.
+///
+/// Zero sized in release builds, where all ids compare equal and getting one is free.
+#[derive(Copy, Clone, Debug, PartialEq, Eq)]
+pub struct UringId {
+    #[cfg(debug_assertions)]
+    id: NonZeroU32,
+}
+
+impl UringId {
+    #[cfg_attr(
+        not(debug_assertions),
+        allow(clippy::missing_const_for_fn, reason = "only const in release")
+    )]
+    fn new() -> Self {
+        Self {
+            #[cfg(debug_assertions)]
+            id: NonZeroU32::new(URING_ID_COUNTER.fetch_add(1, Ordering::Relaxed)).unwrap(),
+        }
+    }
+
+    /// The id of the ring behind `uring`. Doesn't touch the ring in release builds.
+    #[cfg_attr(
+        not(debug_assertions),
+        allow(clippy::missing_const_for_fn, reason = "only const in release")
+    )]
+    pub fn of<U: UringProxy>(uring: &U) -> Self {
+        #[cfg(debug_assertions)]
+        return uring.with(|uring| uring.uid);
+        #[cfg(not(debug_assertions))]
+        {
+            let _ = uring;
+            Self {}
+        }
     }
 }
 
@@ -140,6 +187,7 @@ impl UringOptions {
 /// generic over the [`UringProxy`] trait, which allows users to define their own logic to
 /// provide access to the actual [`Uring`] instance.
 pub struct Uring {
+    uid: UringId,
     ring: IoUring,
     comp: Completions,
     active: u32,
@@ -152,6 +200,7 @@ impl Uring {
     const SUBMISSION_QUEUE_FULL_ERROR: &str =
         "Submission queue full. Consider configuring with more `sq_entries`.";
     const FAILED_TO_ENTER_ERROR: &str = "Failed to enter io_uring";
+    const WRONG_RING_ERROR: &str = "Op uses resources of another ring";
 
     /// Creates a ring with the default options.
     pub fn new() -> Result<Self, Errno> {
@@ -193,6 +242,7 @@ impl Uring {
         U: UringProxy,
         O: SingleOp<U>,
     {
+        debug_assert!(op.matches(self.uid), "{}", Self::WRONG_RING_ERROR);
         // SAFETY: guaranteed by the `SingleOp` impl
         let mut key = unsafe { self.comp.insert_single(waker) };
         self.prep(op, &mut key);
@@ -206,6 +256,7 @@ impl Uring {
         U: UringProxy,
         O: MultiOp<U>,
     {
+        debug_assert!(op.matches(self.uid), "{}", Self::WRONG_RING_ERROR);
         let mut key = self.comp.insert_multi(waker);
         self.prep(op, &mut key);
         key
@@ -311,7 +362,8 @@ impl Uring {
 
     pub(crate) fn make_select_pool(&mut self, block: BufBlock) -> Result<SelectPool, Errno> {
         self.clean_dead();
-        self.buffers.make_select_pool(block, &self.ring, &self.dead)
+        self.buffers
+            .make_select_pool(block, &self.ring, &self.dead, self.uid)
     }
 
     pub(crate) fn make_fixed_pool(&mut self, block: BufBlock) -> Result<FixedPool, Errno> {

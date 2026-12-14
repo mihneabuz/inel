@@ -13,11 +13,11 @@ use rustix::{
 
 use crate::managed::{
     IoSrc, Op, ReadSelect, RecycledSince, SelectBuf, SelectPool, UringProxy, Write,
-    tests::{BadFd, Nop, TestRing, TestWaker, block_on},
+    tests::{BadFd, Nop, TestRing, TestWaker, block_on, run_own},
 };
 
 fn read(ring: &TestRing, src: &impl IoSrc, group: &SelectPool) -> ReadResult {
-    let fut = pin!(ReadSelect::new(src, group).run_on(ring.clone()));
+    let fut = pin!(run_own(ReadSelect::new(src, group), ring));
     block_on(ring, fut)
 }
 
@@ -174,8 +174,8 @@ fn concurrent_reads_get_different_buffers() {
     let (rx1, tx1) = pipe::pipe().unwrap();
     let (rx2, tx2) = pipe::pipe().unwrap();
 
-    let mut first = pin!(ReadSelect::new(&rx1, &group).run_on(ring.clone()));
-    let mut second = pin!(ReadSelect::new(&rx2, &group).run_on(ring.clone()));
+    let mut first = pin!(run_own(ReadSelect::new(&rx1, &group), &ring));
+    let mut second = pin!(run_own(ReadSelect::new(&rx2, &group), &ring));
     submit(first.as_mut());
     submit(second.as_mut());
 
@@ -232,7 +232,10 @@ fn no_buffers_fails_without_waiting() {
 fn bad_fd_keeps_buffer() {
     let ring = TestRing::new();
     let group = SelectPool::new(1, 8, &ring).unwrap();
-    assert_eq!(read(&ring, &BadFd, &group).err(), Some(Errno::BADF));
+    assert_eq!(
+        read(&ring, &BadFd::on(&ring), &group).err(),
+        Some(Errno::BADF)
+    );
 
     let (rx, tx) = pipe::pipe().unwrap();
     io::write(&tx, b"abc").unwrap();
@@ -261,7 +264,7 @@ fn error_after_pick_recycles_buffer() {
     // the kernel picks the buffer before the read fails, and hands it back
     // with the error
     for _ in 0..3 {
-        let fut = pin!(ReadSelect::new_at(&dir, &group, 0).run_on(ring.clone()));
+        let fut = pin!(run_own(ReadSelect::new_at(&dir, &group, 0), &ring));
         assert_eq!(block_on(&ring, fut).err(), Some(Errno::ISDIR));
     }
 }
@@ -272,7 +275,7 @@ fn drop_blocked() {
     let group = SelectPool::new(1, 8, &ring).unwrap();
     let (rx, tx) = pipe::pipe().unwrap();
 
-    submit(pin!(ReadSelect::new(&rx, &group).run_on(ring.clone())));
+    submit(pin!(run_own(ReadSelect::new(&rx, &group), &ring)));
     ring.drain();
 
     io::write(&tx, b"abc").unwrap();
@@ -286,7 +289,7 @@ fn drop_in_flight() {
     let (rx, tx) = pipe::pipe().unwrap();
     io::write(&tx, &[1; 64]).unwrap();
 
-    let mut fut = Box::pin(ReadSelect::new(&rx, &group).run_on(ring.clone()));
+    let mut fut = Box::pin(run_own(ReadSelect::new(&rx, &group), &ring));
     submit(fut.as_mut());
 
     // enter the ring so the read reaches the kernel, without reaping it
@@ -313,7 +316,7 @@ fn drop_completed_unread() {
     let waker = tw.waker();
     let mut cx = Context::from_waker(&waker);
     {
-        let mut fut = pin!(ReadSelect::new(&rx, &group).run_on(ring.clone()));
+        let mut fut = pin!(run_own(ReadSelect::new(&rx, &group), &ring));
         assert!(fut.as_mut().poll(&mut cx).is_pending());
         while !tw.was_woken() {
             ring.wait();
@@ -337,7 +340,7 @@ fn drop_completed_unread_last_handle() {
     {
         // the op holds the only handle, so dropping it frees the group while
         // its unread CQE still holds a buffer
-        let mut fut = pin!(ReadSelect::new(&rx, &group).run_on(ring.clone()));
+        let mut fut = pin!(run_own(ReadSelect::new(&rx, &group), &ring));
         drop(group);
         assert!(fut.as_mut().poll(&mut cx).is_pending());
         while !tw.was_woken() {
@@ -353,7 +356,7 @@ fn drop_unsubmitted() {
     let ring = TestRing::new();
     let group = SelectPool::new(1, 8, &ring).unwrap();
     let (rx, _tx) = pipe::pipe().unwrap();
-    drop(ReadSelect::new(&rx, &group).run_on(ring.clone()));
+    drop(run_own(ReadSelect::new(&rx, &group), &ring));
     // nothing was submitted, so nothing is left to wait for
     ring.drain();
 }
@@ -421,7 +424,7 @@ fn op_outlives_group() {
     drop(group);
 
     io::write(&tx, b"abc").unwrap();
-    let fut = pin!(op.run_on(ring.clone()));
+    let fut = pin!(run_own(op, &ring));
     assert_eq!(&*block_on(&ring, fut).unwrap(), b"abc");
 }
 
@@ -431,7 +434,7 @@ fn in_flight_op_outlives_group() {
     let group = SelectPool::new(1, 8, &ring).unwrap();
     let (rx, tx) = pipe::pipe().unwrap();
 
-    let mut fut = pin!(ReadSelect::new(&rx, &group).run_on(ring.clone()));
+    let mut fut = pin!(run_own(ReadSelect::new(&rx, &group), &ring));
     submit(fut.as_mut());
     drop(group);
 
@@ -446,7 +449,7 @@ fn group_dropped_with_blocked_op() {
     let group = SelectPool::new(1, 8, &ring).unwrap();
     let (rx, _tx) = pipe::pipe().unwrap();
 
-    let mut fut = Box::pin(ReadSelect::new(&rx, &group).run_on(ring.clone()));
+    let mut fut = Box::pin(run_own(ReadSelect::new(&rx, &group), &ring));
     submit(fut.as_mut());
     drop(group);
     drop(fut);
@@ -460,7 +463,7 @@ fn cancelled_op_keeps_group_until_final_cqe() {
     let gid = group.gid();
     let (rx, _tx) = pipe::pipe().unwrap();
 
-    let mut fut = Box::pin(ReadSelect::new(&rx, &group).run_on(ring.clone()));
+    let mut fut = Box::pin(run_own(ReadSelect::new(&rx, &group), &ring));
     submit(fut.as_mut());
     drop(group);
     drop(fut);
@@ -585,7 +588,7 @@ fn lost_result_recycle_wakes_waiter() {
     io::write(&tx, b"abc").unwrap();
 
     let tw = TestWaker::new();
-    let mut fut = Box::pin(ReadSelect::new(&rx, &group).run_on(ring.clone()));
+    let mut fut = Box::pin(run_own(ReadSelect::new(&rx, &group), &ring));
     assert!(
         fut.as_mut()
             .poll(&mut Context::from_waker(&tw.waker()))
@@ -623,4 +626,20 @@ fn wait_outlives_the_pool() {
     assert!(poll_recycled(&mut wait, &tw).is_ready());
     drop(wait);
     ring.drain();
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn pool_of_another_ring_panics() {
+    use super::poll_panics;
+
+    let ring = TestRing::new();
+    let other = TestRing::new();
+    let group = SelectPool::new(1, 8, &ring).unwrap();
+    let (rx, _tx) = pipe::pipe().unwrap();
+
+    // SAFETY: never submitted, the debug check panics first
+    let fut = pin!(unsafe { ReadSelect::new(&rx, &group).run_on_unchecked(other.clone()) });
+    assert!(poll_panics(fut));
+    assert!(other.is_done());
 }

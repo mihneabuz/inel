@@ -8,7 +8,7 @@ use rustix::{
 };
 
 use crate::managed::{
-    DirectFd, IoSrc, Op, OpenDirect, RawSrc, Read, UringProxy,
+    DirectFd, IoSrc, Op, OpenDirect, RawSrc, Read, UringId, UringProxy,
     tests::{TestRing, TestWaker, block_on, read_at, write_at},
 };
 
@@ -32,11 +32,17 @@ fn open_retrying(ring: &TestRing, path: &CStr) -> DirectFd<TestRing> {
 }
 
 /// A slot of the table, owned by nobody.
-struct Slot(u32);
+struct Slot(u32, UringId);
+
+impl Slot {
+    fn on(ring: &TestRing, slot: u32) -> Self {
+        Self(slot, UringId::of(ring))
+    }
+}
 
 impl IoSrc for Slot {
     fn raw_src(&self) -> RawSrc<'_> {
-        RawSrc::Direct(self.0, PhantomData)
+        RawSrc::Direct(self.0, self.1, PhantomData)
     }
 }
 
@@ -82,13 +88,19 @@ fn write_direct() {
 #[test]
 fn empty_slot_is_bad() {
     let ring = TestRing::new();
-    assert_eq!(read_at(&ring, &Slot(5), 1, 0).err(), Some(Errno::BADF));
+    assert_eq!(
+        read_at(&ring, &Slot::on(&ring, 5), 1, 0).err(),
+        Some(Errno::BADF)
+    );
 }
 
 #[test]
 fn slot_out_of_table_is_bad() {
     let ring = TestRing::with_direct_files(4);
-    assert_eq!(read_at(&ring, &Slot(4), 1, 0).err(), Some(Errno::BADF));
+    assert_eq!(
+        read_at(&ring, &Slot::on(&ring, 4), 1, 0).err(),
+        Some(Errno::BADF)
+    );
 }
 
 #[test]
@@ -129,7 +141,7 @@ fn closed_slot_is_bad() {
 
     // the close may run after the read in the fake
     for _ in 0..100 {
-        if read_at(&ring, &Slot(slot), 1, 0) == Err(Errno::BADF) {
+        if read_at(&ring, &Slot::on(&ring, slot), 1, 0) == Err(Errno::BADF) {
             return;
         }
     }
@@ -195,4 +207,24 @@ fn dropped_before_completion_closes_slot() {
     ring.drain();
 
     open_retrying(&ring, CARGO_TOML);
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn used_on_another_ring_panics() {
+    use super::poll_panics;
+
+    let ring = TestRing::new();
+    let other = TestRing::new();
+    let fd = open(&ring, CARGO_TOML, OFlags::RDONLY).unwrap();
+
+    // panics on submit, before anything is pushed to `other`
+    {
+        let fut = pin!(Read::new(&fd, vec![0; 1]).run_on(other.clone()));
+        assert!(poll_panics(fut));
+    }
+    assert!(other.is_done());
+
+    drop(fd);
+    ring.drain();
 }

@@ -15,7 +15,7 @@ use allocator_api2::alloc::{Allocator, Global};
 use rustix::{io::Errno, io_uring::iovec};
 
 use crate::{
-    managed::{Cancellation, CompletionResult, UringProxy, uring::DeadList},
+    managed::{Cancellation, CompletionResult, UringId, UringProxy, uring::DeadList},
     sys::{IoBufRing, IoUring},
     utils::{BufBlock, EpochSignal, FreeListBlock, Handle, HandleDrop, Owner, Slab, Slots},
 };
@@ -134,6 +134,10 @@ impl SelectPool {
         self.handle.gid
     }
 
+    pub(crate) fn matches(&self, uid: UringId) -> bool {
+        self.handle.uid == uid
+    }
+
     /// # Safety
     /// `bid` must come from a CQE of an op that selected from this group, and
     /// be taken only once per CQE. `len` must be at most [`Self::buf_size`],
@@ -224,17 +228,19 @@ pub struct BufGroup {
     ring: IoBufRing,
     recycled: EpochSignal,
     gid: NonZeroU16,
+    uid: UringId,
     dead: Rc<DeadList>,
 }
 
 impl BufGroup {
     /// Puts all the buffers of `block` in a new ring, which must have room for
     /// them (at most 32768). Does not register the ring with the kernel.
-    fn new(gid: NonZeroU16, block: BufBlock, dead: &Rc<DeadList>) -> Self {
+    fn new(gid: NonZeroU16, block: BufBlock, dead: &Rc<DeadList>, uring: UringId) -> Self {
         let count = block.count();
 
         let group = Self {
             gid,
+            uid: uring,
             ring: IoBufRing::new(count),
             recycled: EpochSignal::new(),
             block,
@@ -623,11 +629,12 @@ impl BufManager {
         block: BufBlock,
         ring: &IoUring,
         dead: &Rc<DeadList>,
+        uring: UringId,
     ) -> Result<SelectPool, Errno> {
         let entry = self.groups.vacant_entry();
 
         let gid = Self::gid_from_slot(entry.key()).ok_or(Errno::NXIO)?;
-        let group = BufGroup::new(gid, block, dead);
+        let group = BufGroup::new(gid, block, dead, uring);
 
         unsafe {
             ring.register_buf_ring(&group.ring, gid.get(), 0)?;

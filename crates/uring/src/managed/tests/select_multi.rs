@@ -12,8 +12,8 @@ use rustix::{
 };
 
 use crate::managed::{
-    Op, ReadSelect, ReadSelectMulti, SelectBuf, SelectPool, UringProxy,
-    tests::{TestRing, TestWaker, block_on},
+    ReadSelect, ReadSelectMulti, SelectBuf, SelectPool, UringProxy,
+    tests::{TestRing, TestWaker, block_on, run_own},
 };
 
 /// Polls `stream` until its next item (or its end), waiting on the ring.
@@ -61,7 +61,7 @@ fn reads_until_eof() {
         }
     });
 
-    let mut stream = pin!(ReadSelectMulti::new(&rx, &pool).run_on(ring.clone()));
+    let mut stream = pin!(run_own(ReadSelectMulti::new(&rx, &pool), &ring));
     // the chunks may be read together, but all arrive, then EOF ends the stream
     let mut read = Vec::new();
     while let Some(buf) = next(&ring, stream.as_mut()) {
@@ -79,7 +79,7 @@ fn eof_without_data_ends_the_stream() {
     let (rx, tx) = pipe::pipe().unwrap();
     drop(tx);
 
-    let mut stream = pin!(ReadSelectMulti::new(&rx, &pool).run_on(ring.clone()));
+    let mut stream = pin!(run_own(ReadSelectMulti::new(&rx, &pool), &ring));
     assert!(next(&ring, stream.as_mut()).is_none());
 }
 
@@ -90,7 +90,7 @@ fn each_read_gets_its_own_buffer() {
     let (rx, tx) = pipe::pipe().unwrap();
     io::write(&tx, b"abcdef").unwrap();
 
-    let mut stream = Box::pin(ReadSelectMulti::new(&rx, &pool).run_on(ring.clone()));
+    let mut stream = Box::pin(run_own(ReadSelectMulti::new(&rx, &pool), &ring));
     let first = next(&ring, stream.as_mut()).unwrap().unwrap();
     let second = next(&ring, stream.as_mut()).unwrap().unwrap();
     assert_eq!(&*first, b"abcd");
@@ -109,7 +109,7 @@ fn running_out_of_buffers_ends_the_stream() {
     let (rx, tx) = pipe::pipe().unwrap();
     io::write(&tx, b"hello").unwrap();
 
-    let mut stream = pin!(ReadSelectMulti::new(&rx, &pool).run_on(ring.clone()));
+    let mut stream = pin!(run_own(ReadSelectMulti::new(&rx, &pool), &ring));
     let held = next(&ring, stream.as_mut()).unwrap().unwrap();
     assert_eq!(&*held, b"hello");
 
@@ -120,7 +120,7 @@ fn running_out_of_buffers_ends_the_stream() {
 
     // nothing was read, so a new stream gets the data once the buffer is back
     drop(held);
-    let mut stream = Box::pin(ReadSelectMulti::new(&rx, &pool).run_on(ring.clone()));
+    let mut stream = Box::pin(run_own(ReadSelectMulti::new(&rx, &pool), &ring));
     assert_eq!(data(next(&ring, stream.as_mut())), b"again");
 
     drop(stream);
@@ -133,13 +133,9 @@ fn no_buffers_fails_without_waiting() {
     let pool = SelectPool::new(1, 16, &ring).unwrap();
     let (rx, tx) = pipe::pipe().unwrap();
     io::write(&tx, b"hello").unwrap();
-    let held = block_on(
-        &ring,
-        pin!(ReadSelect::new(&rx, &pool).run_on(ring.clone())),
-    )
-    .unwrap();
+    let held = block_on(&ring, pin!(run_own(ReadSelect::new(&rx, &pool), &ring))).unwrap();
 
-    let mut stream = pin!(ReadSelectMulti::new(&rx, &pool).run_on(ring.clone()));
+    let mut stream = pin!(run_own(ReadSelectMulti::new(&rx, &pool), &ring));
     assert_eq!(err(next(&ring, stream.as_mut())), Errno::NOBUFS);
     assert!(next(&ring, stream.as_mut()).is_none());
     drop(held);
@@ -151,7 +147,7 @@ fn regular_file_fails() {
     let pool = SelectPool::new(1, 16, &ring).unwrap();
     let file = std::fs::File::open("Cargo.toml").unwrap();
 
-    let mut stream = pin!(ReadSelectMulti::new(&file, &pool).run_on(ring.clone()));
+    let mut stream = pin!(run_own(ReadSelectMulti::new(&file, &pool), &ring));
     assert_eq!(err(next(&ring, stream.as_mut())), Errno::BADFD);
     assert!(next(&ring, stream.as_mut()).is_none());
 }
@@ -162,7 +158,7 @@ fn drop_blocked() {
     let pool = SelectPool::new(1, 16, &ring).unwrap();
     let (rx, _tx) = pipe::pipe().unwrap();
 
-    let mut stream = Box::pin(ReadSelectMulti::new(&rx, &pool).run_on(ring.clone()));
+    let mut stream = Box::pin(run_own(ReadSelectMulti::new(&rx, &pool), &ring));
     submit(stream.as_mut());
     drop(stream);
     ring.drain();
@@ -174,7 +170,7 @@ fn drop_with_unread_results_recycles_them() {
     let pool = SelectPool::new(1, 16, &ring).unwrap();
     let (rx, tx) = pipe::pipe().unwrap();
 
-    let mut stream = Box::pin(ReadSelectMulti::new(&rx, &pool).run_on(ring.clone()));
+    let mut stream = Box::pin(run_own(ReadSelectMulti::new(&rx, &pool), &ring));
     submit(stream.as_mut());
     io::write(&tx, b"hello").unwrap();
     // reaps the read's CQE (or, under the fake, maybe only a later one)
@@ -184,10 +180,7 @@ fn drop_with_unread_results_recycles_them() {
 
     // the only buffer is back, whether it was read into or not
     io::write(&tx, b"!").unwrap();
-    let buf = block_on(
-        &ring,
-        pin!(ReadSelect::new(&rx, &pool).run_on(ring.clone())),
-    );
+    let buf = block_on(&ring, pin!(run_own(ReadSelect::new(&rx, &pool), &ring)));
     assert!(buf.is_ok());
 }
 
@@ -198,7 +191,7 @@ fn drop_after_items_keeps_taken_buffers() {
     let (rx, tx) = pipe::pipe().unwrap();
     io::write(&tx, b"hello").unwrap();
 
-    let mut stream = Box::pin(ReadSelectMulti::new(&rx, &pool).run_on(ring.clone()));
+    let mut stream = Box::pin(run_own(ReadSelectMulti::new(&rx, &pool), &ring));
     let buf = next(&ring, stream.as_mut()).unwrap().unwrap();
     drop(stream);
     ring.drain();

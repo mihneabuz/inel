@@ -30,9 +30,9 @@ use rustix::{
 
 use crate::{
     managed::{
-        IoSrc, RawSrc, Read, Uring, UringProxy, Write,
+        IoSrc, RawSrc, Read, Submission, Uring, UringId, UringProxy, Write,
         key::Hints,
-        submission::{Op, Scratch},
+        submission::{AnyRing, Op, Scratch},
     },
     sys::Sqe,
 };
@@ -100,6 +100,27 @@ impl TestRing {
     }
 }
 
+/// Runs an op that holds resources of `ring` (like a buffer group) on it.
+pub fn run_own<O: Op>(op: O, ring: &TestRing) -> Submission<O, TestRing> {
+    // SAFETY: tests only use resources of the ring they run on (checked on
+    // submit in debug builds)
+    unsafe { op.run_on_unchecked(ring.clone()) }
+}
+
+/// Whether polling `fut` once panics, like submitting an op on the wrong ring.
+#[cfg(debug_assertions)]
+pub fn poll_panics<F: Future>(fut: Pin<&mut F>) -> bool {
+    use std::panic::{self, AssertUnwindSafe};
+
+    let tw = TestWaker::new();
+    let waker = tw.waker();
+    let mut cx = Context::from_waker(&waker);
+    panic::catch_unwind(AssertUnwindSafe(|| {
+        let _ = fut.poll(&mut cx);
+    }))
+    .is_err()
+}
+
 pub fn block_on<F: Future>(ring: &TestRing, mut fut: Pin<&mut F>) -> F::Output {
     let tw = TestWaker::new();
     let waker = tw.waker();
@@ -145,11 +166,17 @@ pub fn write_at(
 
 /// An fd that is never valid, for error paths: a direct descriptor slot far
 /// past the end of any table (`-1` can't be a `BorrowedFd`).
-pub struct BadFd;
+pub struct BadFd(UringId);
+
+impl BadFd {
+    pub fn on(ring: &TestRing) -> Self {
+        Self(UringId::of(ring))
+    }
+}
 
 impl IoSrc for BadFd {
     fn raw_src(&self) -> RawSrc<'_> {
-        RawSrc::Direct(i32::MAX as u32, PhantomData)
+        RawSrc::Direct(i32::MAX as u32, self.0, PhantomData)
     }
 }
 
@@ -161,6 +188,9 @@ unsafe impl Op for Nop {
         sqe.prep_nop();
     }
 }
+
+// SAFETY: holds no ring-bound resources
+unsafe impl AnyRing for Nop {}
 
 // SAFETY: never multishot
 unsafe impl<U: UringProxy> SingleOp<U> for Nop {
@@ -200,6 +230,9 @@ unsafe impl Op for OwnedOp {
         (self.resource.into(), true)
     }
 }
+
+// SAFETY: holds no ring-bound resources
+unsafe impl AnyRing for OwnedOp {}
 
 // SAFETY: never multishot
 unsafe impl<U: UringProxy> SingleOp<U> for OwnedOp {
@@ -244,6 +277,9 @@ unsafe impl Op for Timeout {
         (self.ts.into(), true)
     }
 }
+
+// SAFETY: holds no ring-bound resources
+unsafe impl AnyRing for Timeout {}
 
 // SAFETY: never multishot
 unsafe impl<U: UringProxy> SingleOp<U> for Timeout {
