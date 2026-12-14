@@ -515,6 +515,8 @@ enum Op {
         off: u64,
         /// Buffer group to pick the buffer from when the read runs.
         select: Option<u16>,
+        /// Keeps reading (into a new buffer each time) until EOF or an error.
+        multishot: bool,
     },
     Write {
         fd: Resolved,
@@ -575,6 +577,18 @@ impl Op {
             return Err(Errno::BADF);
         }
 
+        // a multishot read can only wait on files that can be polled. Decided
+        // by file type, since miri can't epoll regular files.
+        if self.is_multishot() {
+            let file_type = fs::FileType::from_raw_mode(fs::fstat(fd.as_fd()?)?.st_mode);
+            if matches!(
+                file_type,
+                fs::FileType::RegularFile | fs::FileType::Directory
+            ) {
+                return Err(Errno::BADFD);
+            }
+        }
+
         if let Self::Read {
             select: Some(bgid), ..
         } = *self
@@ -594,6 +608,16 @@ impl Op {
             Self::Write { fd, off, .. } if *off == u64::MAX => Some((fd, epoll::EventFlags::OUT)),
             _ => None,
         }
+    }
+
+    const fn is_multishot(&self) -> bool {
+        matches!(
+            self,
+            Self::Read {
+                multishot: true,
+                ..
+            }
+        )
     }
 }
 
@@ -658,6 +682,9 @@ struct Request {
     /// Cancellation returned `-EALREADY`; the request completes normally if it
     /// can make progress, or with `-ECANCELED` if it would have to wait.
     cancel_requested: bool,
+    /// A multishot request that already posted: like the kernel, it waits for
+    /// readiness before checking for a buffer again.
+    rearmed: bool,
 }
 
 struct State {
@@ -681,6 +708,19 @@ struct State {
 }
 
 impl State {
+    /// Consumes the buffer a read picked (`(bgid, bid)`), returning the CQE
+    /// flags that tell the user which one it was.
+    fn consume_buf(&mut self, selected: Option<(u16, u16)>) -> IoringCqeFlags {
+        let Some((bgid, bid)) = selected else {
+            return IoringCqeFlags::empty();
+        };
+        if let Some(ring) = self.buf_rings.get_mut(&bgid) {
+            ring.head = ring.head.wrapping_add(1);
+        }
+        IoringCqeFlags::BUFFER
+            | IoringCqeFlags::from_bits_retain(u32::from(bid) << IORING_CQE_BUFFER_SHIFT)
+    }
+
     /// The file an SQE names, either a regular fd or (`IOSQE_FIXED_FILE`) a
     /// direct descriptor slot.
     fn resolve(&self, sqe: &io_uring_sqe) -> Result<Resolved, Errno> {
@@ -1074,6 +1114,7 @@ impl Kernel {
             IoringOp::Write,
             IoringOp::ReadFixed,
             IoringOp::WriteFixed,
+            IoringOp::ReadMultishot,
         ];
         if !known.iter().any(|op| *op as u8 == opcode) {
             return self.post(state, user_data, -Errno::INVAL.raw_os_error(), false);
@@ -1095,7 +1136,9 @@ impl Kernel {
             return Err(Errno::INVAL);
         }
         // like the kernel, before the op's own checks
-        if sqe.flags.contains(IoringSqeFlags::BUFFER_SELECT) && sqe.opcode != IoringOp::Read {
+        if sqe.flags.contains(IoringSqeFlags::BUFFER_SELECT)
+            && !matches!(sqe.opcode, IoringOp::Read | IoringOp::ReadMultishot)
+        {
             return Err(Errno::OPNOTSUPP);
         }
 
@@ -1242,6 +1285,7 @@ impl Kernel {
                                 len,
                                 off,
                                 select,
+                                multishot: false,
                             }
                         }
                         IoringOp::ReadFixed => Op::Read {
@@ -1250,8 +1294,31 @@ impl Kernel {
                             len,
                             off,
                             select: None,
+                            multishot: false,
                         },
                         _ => Op::Write { fd, buf, len, off },
+                    }))
+                }
+
+                IoringOp::ReadMultishot => {
+                    if !sqe.flags.contains(IoringSqeFlags::BUFFER_SELECT) || !addr.is_null() {
+                        return Err(Errno::INVAL);
+                    }
+                    let attr_type_mask = sqe.addr3_or_cmd.addr3.__pad2[0];
+                    if op_flags != 0 || sqe.ioprio.ioprio != 0 || attr_type_mask != 0 {
+                        return Err(Errno::INVAL);
+                    }
+                    // only pollable files, which have no position to read at
+                    if off != 0 && off != u64::MAX {
+                        return Err(Errno::INVAL);
+                    }
+                    Ok(Some(Op::Read {
+                        fd: state.resolve(sqe)?,
+                        buf: UserPtr(ptr::null_mut()),
+                        len,
+                        off: u64::MAX,
+                        select: Some(buf_group),
+                        multishot: true,
                     }))
                 }
 
@@ -1284,6 +1351,7 @@ impl Kernel {
                 status,
                 ready: false,
                 cancel_requested: false,
+                rearmed: false,
             },
         );
     }
@@ -1524,6 +1592,7 @@ impl Kernel {
         let id = state.ready.swap_remove(pick);
         let req = &state.requests[&id];
         if !req.ready
+            && !req.rearmed
             && let Err(err) = req.op.issue(&state)
         {
             let req = state.requests.remove(&id).unwrap();
@@ -1615,6 +1684,15 @@ impl Kernel {
                 req.status = Status::Queued;
                 state.ready.push(id);
             }
+            // more may follow: the request stays, waiting for data again
+            Ok(n) if n > 0 && op.is_multishot() => {
+                let user_data = req.user_data;
+                req.status = Status::Queued;
+                req.rearmed = true;
+                state.ready.push(id);
+                let flags = state.consume_buf(selected) | IoringCqeFlags::MORE;
+                self.post_flags(&mut state, user_data, n, flags, false);
+            }
             res => {
                 let req = state.requests.remove(&id).unwrap();
                 let res = match (&op, res) {
@@ -1625,18 +1703,10 @@ impl Kernel {
                     (_, res) => res,
                 };
                 let res = res.unwrap_or_else(|err| -err.raw_os_error());
-                // the picked buffer is consumed even if the read failed, and
-                // the CQE says which one it was
-                let mut flags = IoringCqeFlags::empty();
-                if let Some((bgid, bid)) = selected {
-                    if let Some(ring) = state.buf_rings.get_mut(&bgid) {
-                        ring.head = ring.head.wrapping_add(1);
-                    }
-                    flags = IoringCqeFlags::BUFFER
-                        | IoringCqeFlags::from_bits_retain(
-                            u32::from(bid) << IORING_CQE_BUFFER_SHIFT,
-                        );
-                }
+                // a single read consumes the picked buffer even if it failed,
+                // the final CQE of a multishot one (EOF or an error) leaves it
+                let selected = selected.filter(|_| !op.is_multishot());
+                let flags = state.consume_buf(selected);
                 self.post_flags(&mut state, req.user_data, res, flags, req.skip_success);
             }
         }

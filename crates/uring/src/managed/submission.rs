@@ -142,9 +142,12 @@ pub unsafe trait SingleOp<U: UringProxy>: Op {
 /// These should not be run manually, but instead wrapped in a [`Submission`] and driven
 /// through the [`Stream`] trait. This trait is fully safe, as the [`Submission`] can
 /// handle any number of completion results.
+///
+/// [`Self::result`] returns `None` for a CQE that yields no item, such as the final
+/// CQE of a multishot read at EOF, which then just ends the stream.
 pub trait MultiOp<U: UringProxy>: Op {
     type Output;
-    fn result(&mut self, cqe: CompletionResult, ring: &U) -> Self::Output;
+    fn result(&mut self, cqe: CompletionResult, ring: &U) -> Option<Self::Output>;
 }
 
 /// The state of an op.
@@ -288,26 +291,25 @@ impl<O: MultiOp<U>, U: UringProxy> Stream for Submission<O, U> {
                 Poll::Pending
             }
 
-            #[allow(clippy::option_if_let_else)]
-            SubmissionState::Submitted(ref key) => match this.uring.result(key) {
-                Some(result) => {
-                    let has_more = result.has_more();
-                    let res = this.op.result(result, &this.uring);
-                    if !has_more {
-                        this.state = SubmissionState::Completed;
-                        // SAFETY: we got the last completion of the op so there are
-                        // no more references to it in the kernel, and the state is
-                        // Completed
-                        unsafe { this.drop_op() };
-                    }
-                    Poll::Ready(Some(res))
-                }
-                None => {
+            SubmissionState::Submitted(ref key) => {
+                let Some(result) = this.uring.result(key) else {
                     // the stream may have moved to another task since the last poll
                     this.uring.update(key, cx.waker());
-                    Poll::Pending
+                    return Poll::Pending;
+                };
+
+                let has_more = result.has_more();
+                let res = this.op.result(result, &this.uring);
+
+                if !has_more {
+                    this.state = SubmissionState::Completed;
+                    // SAFETY: we got the last completion of the op so there are no
+                    // more references to it in the kernel, and the state is Completed
+                    unsafe { this.drop_op() };
                 }
-            },
+
+                Poll::Ready(res)
+            }
 
             SubmissionState::Completed => Poll::Ready(None),
         }

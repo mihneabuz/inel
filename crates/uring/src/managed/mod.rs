@@ -19,7 +19,8 @@ pub use group::{
 };
 pub use key::Hints;
 pub use ops::{
-    At, Current, Offset, Open, OpenDirect, Read, ReadFixed, ReadSelect, Write, WriteFixed,
+    At, Current, Offset, Open, OpenDirect, Read, ReadFixed, ReadSelect, ReadSelectMulti, Write,
+    WriteFixed,
 };
 pub use proxy::UringProxy;
 pub(crate) use proxy::UringProxyExt;

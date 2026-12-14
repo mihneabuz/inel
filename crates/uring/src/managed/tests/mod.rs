@@ -6,6 +6,7 @@ mod fixed;
 mod open;
 mod read;
 mod select;
+mod select_multi;
 mod shutdown;
 mod submission;
 mod write;
@@ -171,8 +172,8 @@ unsafe impl<U: UringProxy> SingleOp<U> for Nop {
 
 impl<U: UringProxy> MultiOp<U> for Nop {
     type Output = i32;
-    fn result(&mut self, cqe: CompletionResult, _: &U) -> i32 {
-        cqe.result()
+    fn result(&mut self, cqe: CompletionResult, _: &U) -> Option<i32> {
+        Some(cqe.result())
     }
 }
 
@@ -208,7 +209,9 @@ unsafe impl<U: UringProxy> SingleOp<U> for OwnedOp {
 
 impl<U: UringProxy> MultiOp<U> for OwnedOp {
     type Output = ();
-    fn result(&mut self, _: CompletionResult, _: &U) {}
+    fn result(&mut self, _: CompletionResult, _: &U) -> Option<()> {
+        Some(())
+    }
 }
 
 /// Timeout; the kernel copies the timespec during submission.
@@ -252,8 +255,8 @@ unsafe impl<U: UringProxy> SingleOp<U> for Timeout {
 
 impl<U: UringProxy> MultiOp<U> for Timeout {
     type Output = i32;
-    fn result(&mut self, cqe: CompletionResult, _: &U) -> i32 {
-        cqe.result()
+    fn result(&mut self, cqe: CompletionResult, _: &U) -> Option<i32> {
+        Some(cqe.result())
     }
 }
 

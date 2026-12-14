@@ -14,7 +14,7 @@ use crate::{
         cancellation::Cancellation,
         completion::CompletionResult,
         key::Hints,
-        submission::{Op, Scratch, SingleOp},
+        submission::{MultiOp, Op, Scratch, SingleOp},
     },
     sys::{FILE_INDEX_ALLOC, Sqe},
 };
@@ -351,6 +351,69 @@ unsafe impl<U: UringProxy, O: Offset> SingleOp<U> for ReadSelect<'_, O> {
                 // initialized
                 drop(unsafe { self.pool.take(bid, 0) });
                 Err(err)
+            }
+            (Ok(_), None) => unreachable!("buffer select read completed without a buffer"),
+        }
+    }
+}
+
+/// The multishot variant of [`ReadSelect`]: a stream of buffers picked from
+/// `pool`, one per read, for as long as data keeps arriving. Only for pollable
+/// fds (pipes, sockets, ...); others fail with `EBADFD`.
+///
+/// The stream ends at EOF, or after the first error. Running out of buffers
+/// is an error too (`ENOBUFS`), after which a new read has to be submitted.
+///
+/// Holds its own handle to the pool, like [`ReadSelect`]. Buffers read but not
+/// taken out when the stream is dropped go back to the pool.
+pub struct ReadSelectMulti<'a> {
+    src: RawSrc<'a>,
+    pool: SelectPool,
+}
+
+impl<'a> ReadSelectMulti<'a> {
+    pub fn new(src: &'a impl IoSrc, pool: &SelectPool) -> Self {
+        Self {
+            src: src.raw_src(),
+            pool: pool.clone(),
+        }
+    }
+}
+
+// SAFETY: the SQE references no memory, the kernel picks a buffer from the
+// pool, whose handle is handed over on cancel
+unsafe impl Op for ReadSelectMulti<'_> {
+    fn prep(&mut self, sqe: &mut Sqe, hints: &mut Hints, _scratch: &Scratch) {
+        // a length of 0 reads up to the size of the picked buffer
+        sqe.prep_read_multishot(
+            self.src.raw_fd(),
+            0,
+            Current.position(),
+            self.pool.gid().get(),
+        );
+        sqe.add_flag(self.src.flags());
+        hints.set_used_group_id(self.pool.gid());
+    }
+
+    fn cancel(self) -> (Cancellation, bool) {
+        (self.pool.into_cancel(), true)
+    }
+}
+
+impl<U: UringProxy> MultiOp<U> for ReadSelectMulti<'_> {
+    type Output = Result<SelectBuf, Errno>;
+
+    fn result(&mut self, cqe: CompletionResult, _: &U) -> Option<Self::Output> {
+        match (expect_positive(&cqe), cqe.buffer_id()) {
+            // SAFETY: the kernel is done with the buffer and wrote exactly n bytes
+            (Ok(n), Some(bid)) => Some(Ok(unsafe { self.pool.clone().take(bid, n as u32) })),
+            // EOF, the final CQE carries no buffer
+            (Ok(0), None) => None,
+            (Err(err), None) => Some(Err(err)),
+            (Err(err), Some(bid)) => {
+                // SAFETY: the bid comes from this CQE, and 0 bytes are always initialized
+                drop(unsafe { self.pool.clone().take(bid, 0) });
+                Some(Err(err))
             }
             (Ok(_), None) => unreachable!("buffer select read completed without a buffer"),
         }
