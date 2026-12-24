@@ -9,6 +9,7 @@ mod select;
 mod select_multi;
 mod shutdown;
 mod submission;
+mod vectored;
 mod write;
 
 use std::{

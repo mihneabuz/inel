@@ -19,8 +19,8 @@
 //!   the request: that must be read during submission, exactly like the
 //!   kernel, since the user side may free it as soon as `io_uring_enter`
 //!   returns (e.g. the managed layer's `Scratch` memory). This covers the
-//!   openat path and the timeout timespec, and will cover things like the
-//!   connect sockaddr;
+//!   openat path, the timeout timespec and the readv/writev iovec array, and
+//!   will cover things like the connect sockaddr;
 //! - consumed SQE slots are filled with garbage, so `prep_*` functions that
 //!   rely on stale fields fail with `-EINVAL`;
 //! - cancellation may return `-EALREADY` and let the request run to
@@ -97,6 +97,8 @@ const MAX_FIXED_FILES: u32 = 1 << 20;
 const MAX_FIXED_BUFFERS: u32 = 1 << 14;
 /// The kernel's limit on the size of one fixed buffer (`SZ_1G`).
 const MAX_FIXED_BUFFER_LEN: usize = 1 << 30;
+/// The most iovecs a vectored read or write takes.
+const UIO_MAXIOV: u32 = 1024;
 const WAKE_TOKEN: u64 = u64::MAX;
 
 /// `IORING_NOP_INJECT_RESULT`
@@ -524,6 +526,18 @@ enum Op {
         len: u32,
         off: u64,
     },
+    /// The iovec array is copied at submission, the buffers it points to are
+    /// only accessed when the request runs.
+    Readv {
+        fd: Resolved,
+        iovs: Vec<(UserPtr, u32)>,
+        off: u64,
+    },
+    Writev {
+        fd: Resolved,
+        iovs: Vec<(UserPtr, u32)>,
+        off: u64,
+    },
 }
 
 /// The file a request works on. Direct descriptors are looked up when the
@@ -566,8 +580,8 @@ impl Op {
     /// read actually runs.
     fn issue(&self, state: &State) -> Result<(), Errno> {
         let (fd, read) = match self {
-            Self::Read { fd, .. } => (fd, true),
-            Self::Write { fd, .. } => (fd, false),
+            Self::Read { fd, .. } | Self::Readv { fd, .. } => (fd, true),
+            Self::Write { fd, .. } | Self::Writev { fd, .. } => (fd, false),
             _ => return Ok(()),
         };
 
@@ -604,8 +618,12 @@ impl Op {
     /// thread.
     fn readiness(&self) -> Option<(&Resolved, epoll::EventFlags)> {
         match self {
-            Self::Read { fd, off, .. } if *off == u64::MAX => Some((fd, epoll::EventFlags::IN)),
-            Self::Write { fd, off, .. } if *off == u64::MAX => Some((fd, epoll::EventFlags::OUT)),
+            Self::Read { fd, off, .. } | Self::Readv { fd, off, .. } if *off == u64::MAX => {
+                Some((fd, epoll::EventFlags::IN))
+            }
+            Self::Write { fd, off, .. } | Self::Writev { fd, off, .. } if *off == u64::MAX => {
+                Some((fd, epoll::EventFlags::OUT))
+            }
             _ => None,
         }
     }
@@ -1115,6 +1133,8 @@ impl Kernel {
             IoringOp::ReadFixed,
             IoringOp::WriteFixed,
             IoringOp::ReadMultishot,
+            IoringOp::Readv,
+            IoringOp::Writev,
         ];
         if !known.iter().any(|op| *op as u8 == opcode) {
             return self.post(state, user_data, -Errno::INVAL.raw_os_error(), false);
@@ -1297,6 +1317,33 @@ impl Kernel {
                             multishot: false,
                         },
                         _ => Op::Write { fd, buf, len, off },
+                    }))
+                }
+
+                IoringOp::Readv | IoringOp::Writev => {
+                    // no RWF_* flags, priorities or PI attributes supported yet
+                    let attr_type_mask = sqe.addr3_or_cmd.addr3.__pad2[0];
+                    if op_flags != 0 || sqe.ioprio.ioprio != 0 || attr_type_mask != 0 {
+                        return Err(Errno::INVAL);
+                    }
+                    if len > UIO_MAXIOV {
+                        return Err(Errno::INVAL);
+                    }
+                    if addr.is_null() && len != 0 {
+                        return Err(Errno::FAULT);
+                    }
+                    let fd = state.resolve(sqe)?;
+                    // the kernel copies the iovec array during submission
+                    let iovecs = addr.cast::<iovec>();
+                    let mut iovs = Vec::with_capacity(len as usize);
+                    for i in 0..len as usize {
+                        let iov = iovecs.add(i).read_unaligned();
+                        let len = u32::try_from(iov.iov_len).map_err(|_| Errno::INVAL)?;
+                        iovs.push((UserPtr(iov.iov_base.cast()), len));
+                    }
+                    Ok(Some(match sqe.opcode {
+                        IoringOp::Readv => Op::Readv { fd, iovs, off },
+                        _ => Op::Writev { fd, iovs, off },
                     }))
                 }
 
@@ -1837,6 +1884,48 @@ unsafe fn execute(op: &Op) -> Result<i32, Errno> {
                 io::write(fd, buf)?
             } else {
                 io::pwrite(fd, buf, off)?
+            }
+        }
+
+        // miri has no readv/writev, so these go through a bounce buffer, still
+        // with a single syscall to keep the atomicity of the real ones
+        Op::Readv {
+            ref fd,
+            ref iovs,
+            off,
+        } => {
+            let fd = fd.as_fd()?;
+            let total = iovs.iter().map(|&(_, len)| len as usize).sum();
+            let mut bounce = vec![0; total];
+            let n = if off == u64::MAX {
+                io::read(fd, &mut bounce)?
+            } else {
+                io::pread(fd, &mut bounce, off)?
+            };
+            let mut rest = &bounce[..n];
+            for &(buf, len) in iovs {
+                let take = rest.len().min(len as usize);
+                let dst = unsafe { user_slice_mut::<u8>(buf, take as u32) }?;
+                dst.copy_from_slice(&rest[..take]);
+                rest = &rest[take..];
+            }
+            n
+        }
+
+        Op::Writev {
+            ref fd,
+            ref iovs,
+            off,
+        } => {
+            let fd = fd.as_fd()?;
+            let mut bounce = Vec::new();
+            for &(buf, len) in iovs {
+                bounce.extend_from_slice(unsafe { user_slice(buf, len) }?);
+            }
+            if off == u64::MAX {
+                io::write(fd, &bounce)?
+            } else {
+                io::pwrite(fd, &bounce, off)?
             }
         }
     };

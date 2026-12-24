@@ -4,6 +4,8 @@ use core::{
     ptr::{self, NonNull},
 };
 
+use rustix::io_uring::iovec;
+
 use crate::managed::{
     cancellation::Cancellation,
     group::{FixedBuf, SelectBuf},
@@ -571,3 +573,131 @@ impl<B: RawBuf> Drop for InFlight<B> {
         drop(unsafe { B::from_raw(ptr::read(&self.raw)) });
     }
 }
+
+mod sealed {
+    pub trait Sealed {}
+}
+
+/// Several buffers that a vectored write sends one after the other.
+///
+/// Implemented for tuples of 2 to 6 [`IoBuf`]s.
+///
+/// # Safety
+/// The iovecs returned by `iovecs` must describe initialized memory valid for
+/// reads, which stays valid for as long as the `InFlight` exists, even if it is
+/// moved.
+pub unsafe trait IoBufBundle: sealed::Sealed + Sized {
+    /// The buffers while the op is in flight. Dropping it releases them, so
+    /// it must only be dropped once the kernel is done with them.
+    type Bundle;
+    /// The iovecs of the buffers.
+    type Iovecs: AsRef<[iovec]>;
+
+    fn into_bundle(self) -> Self::Bundle;
+
+    /// # Safety
+    /// The kernel must be done with the buffers.
+    unsafe fn from_bundle(bufs: Self::Bundle) -> Self;
+
+    fn iovecs(bufs: &Self::Bundle) -> Self::Iovecs;
+}
+
+/// Several buffers that a vectored read fills one after the other.
+///
+/// Implemented for tuples of 2 to 6 [`IoBufMut`]s.
+///
+/// # Safety
+/// The iovecs returned by `iovecs_mut` must describe memory valid for writes,
+/// which stays valid for as long as the `InFlight` exists, even if it is moved.
+pub unsafe trait IoBufBundleMut: sealed::Sealed + Sized {
+    /// The buffers while the op is in flight. Dropping it releases them, so
+    /// it must only be dropped once the kernel is done with them.
+    type Bundle;
+    /// The iovecs of the buffers.
+    type Iovecs: AsRef<[iovec]>;
+
+    fn into_bundle(self) -> Self::Bundle;
+
+    /// # Safety
+    /// The kernel must be done with the buffers.
+    unsafe fn from_bundle(bufs: Self::Bundle) -> Self;
+
+    /// Rebuilds the buffers after the op wrote `n` bytes into them, filling
+    /// each one before moving on to the next.
+    ///
+    /// # Safety
+    /// The kernel must be done with the buffers, and must have written `n`
+    /// bytes to the regions described by `iovecs_mut`, in order.
+    unsafe fn from_bundle_init(bufs: Self::Bundle, n: usize) -> Self;
+
+    fn iovecs_mut(bufs: &mut Self::Bundle) -> Self::Iovecs;
+}
+
+macro_rules! impl_bundles {
+    ($n:literal: $($B:ident . $i:tt),+) => {
+        impl<$($B),+> sealed::Sealed for ($($B,)+) {}
+
+        // SAFETY: each iovec is the region of an `InFlight`, see `IoBuf`
+        unsafe impl<$($B: IoBuf),+> IoBufBundle for ($($B,)+) {
+            type Bundle = ($(InFlight<$B>,)+);
+            type Iovecs = [iovec; $n];
+
+            fn into_bundle(self) -> Self::Bundle {
+                ($(InFlight::new(self.$i),)+)
+            }
+
+            unsafe fn from_bundle(bufs: Self::Bundle) -> Self {
+                // SAFETY: the caller guarantees the kernel is done with them
+                unsafe { ($(bufs.$i.into_inner(),)+) }
+            }
+
+            fn iovecs(bufs: &Self::Bundle) -> Self::Iovecs {
+                [$({
+                    let (ptr, len) = bufs.$i.raw_buf();
+                    iovec { iov_base: ptr.cast_mut().cast(), iov_len: len }
+                }),+]
+            }
+        }
+
+        // SAFETY: each iovec is the region of an `InFlight`, see `IoBufMut`
+        unsafe impl<$($B: IoBufMut),+> IoBufBundleMut for ($($B,)+) {
+            type Bundle = ($(InFlight<$B>,)+);
+            type Iovecs = [iovec; $n];
+
+            fn into_bundle(self) -> Self::Bundle {
+                ($(InFlight::new(self.$i),)+)
+            }
+
+            unsafe fn from_bundle(bufs: Self::Bundle) -> Self {
+                // SAFETY: the caller guarantees the kernel is done with them
+                unsafe { ($(bufs.$i.into_inner(),)+) }
+            }
+
+            #[allow(unused_assignments, reason = "the last buffer leaves `rest` unused")]
+            unsafe fn from_bundle_init(mut bufs: Self::Bundle, n: usize) -> Self {
+                let mut rest = n;
+                ($({
+                    let (_, len) = bufs.$i.raw_buf_mut();
+                    let written = rest.min(len);
+                    rest -= written;
+                    // SAFETY: the kernel filled the earlier buffers first, so
+                    // it wrote the first `written` bytes of this one
+                    unsafe { bufs.$i.into_inner_init(written) }
+                },)+)
+            }
+
+            fn iovecs_mut(bufs: &mut Self::Bundle) -> Self::Iovecs {
+                [$({
+                    let (ptr, len) = bufs.$i.raw_buf_mut();
+                    iovec { iov_base: ptr.cast(), iov_len: len }
+                }),+]
+            }
+        }
+    };
+}
+
+impl_bundles!(2: A.0, B.1);
+impl_bundles!(3: A.0, B.1, C.2);
+impl_bundles!(4: A.0, B.1, C.2, D.3);
+impl_bundles!(5: A.0, B.1, C.2, D.3, E.4);
+impl_bundles!(6: A.0, B.1, C.2, D.3, E.4, F.5);

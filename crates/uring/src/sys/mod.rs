@@ -32,7 +32,11 @@ mod system;
 #[cfg(test)]
 mod tests;
 
-const REQUIRED_FEATURES: IoringFeatureFlags = IoringFeatureFlags::SINGLE_MMAP;
+/// `SUBMIT_STABLE`: anything the kernel reads from user memory to prepare a
+/// request (paths, iovec arrays, ...) is consumed by the time it consumed the
+/// SQE, which lets the managed layer put it in short-lived scratch memory.
+const REQUIRED_FEATURES: IoringFeatureFlags =
+    IoringFeatureFlags::SINGLE_MMAP.union(IoringFeatureFlags::SUBMIT_STABLE);
 
 /// `IORING_FILE_INDEX_ALLOC`: as an op's file index, asks the kernel to pick a
 /// free direct descriptor slot (within the alloc range) and return it as the

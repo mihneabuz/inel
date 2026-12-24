@@ -10,7 +10,7 @@ use rustix::{
 use crate::{
     managed::{
         UringProxy,
-        buffer::{InFlight, IoBuf, IoBufFixed, IoBufMut},
+        buffer::{InFlight, IoBuf, IoBufBundle, IoBufBundleMut, IoBufFixed, IoBufMut},
         cancellation::Cancellation,
         completion::CompletionResult,
         fd::{DirectFd, IoSrc, RawSrc, UringFd},
@@ -184,6 +184,141 @@ unsafe impl<U: UringProxy, B: IoBuf, O: Offset> SingleOp<U> for Write<'_, B, O> 
         // SAFETY: we got the CQE, so the kernel is done with the buffer
         let buf = unsafe { self.buf.into_inner() };
         (buf, expect_positive(&cqe))
+    }
+}
+
+/// A vectored [`Read`], filling several buffers one after the other.
+///
+/// The bytes read are spread over the buffers in order, so for buffers that
+/// track their length (like `Vec<u8>`), the ones after the last byte read come
+/// back empty.
+pub struct ReadVectored<'a, T: IoBufBundleMut, O: Offset = Current> {
+    src: RawSrc<'a>,
+    bufs: T::Bundle,
+    offset: O,
+}
+
+impl<'a, T: IoBufBundleMut> ReadVectored<'a, T> {
+    pub fn new(src: &'a impl IoSrc, bufs: T) -> Self {
+        Self {
+            src: src.raw_src(),
+            bufs: bufs.into_bundle(),
+            offset: Current,
+        }
+    }
+}
+
+impl<'a, T: IoBufBundleMut> ReadVectored<'a, T, At> {
+    pub fn new_at(src: &'a impl IoSrc, bufs: T, offset: usize) -> Self {
+        Self {
+            src: src.raw_src(),
+            bufs: bufs.into_bundle(),
+            offset: At(offset),
+        }
+    }
+}
+
+// SAFETY: the SQE references the iovec array, which the kernel copies during
+// submission so it lives in scratch, and the buffers, which live behind
+// `InFlight` and are handed over (boxed) on cancel
+unsafe impl<T: IoBufBundleMut, O: Offset> Op for ReadVectored<'_, T, O> {
+    fn prep(&mut self, sqe: &mut Sqe, _hints: &mut Hints, scratch: &Scratch) {
+        let iovecs = T::iovecs_mut(&mut self.bufs);
+        let iov = scratch.alloc_slice_copy(iovecs.as_ref());
+        let off = self.offset.position();
+        sqe.prep_readv(self.src.raw_fd(), iov.cast(), iov.len() as u32, off);
+        sqe.add_flag(self.src.flags());
+    }
+
+    fn cancel(self) -> (Cancellation, bool) {
+        (Cancellation::boxed(self.bufs), true)
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
+}
+
+// SAFETY: the only ring-bound resource is the source, and a direct descriptor
+// of another ring just names a different file
+unsafe impl<T: IoBufBundleMut, O: Offset> AnyRing for ReadVectored<'_, T, O> {}
+
+// SAFETY: a plain read, one CQE
+unsafe impl<U: UringProxy, T: IoBufBundleMut, O: Offset> SingleOp<U> for ReadVectored<'_, T, O> {
+    type Output = (T, Result<usize, Errno>);
+
+    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+        let res = expect_positive(&cqe);
+        // SAFETY: we got the CQE, so the kernel is done with the buffers, and
+        // it filled them in order
+        let bufs = match res {
+            Ok(n) => unsafe { T::from_bundle_init(self.bufs, n) },
+            Err(_) => unsafe { T::from_bundle(self.bufs) },
+        };
+        (bufs, res)
+    }
+}
+
+/// A vectored [`Write`], sending several buffers one after the other.
+pub struct WriteVectored<'a, T: IoBufBundle, O: Offset = Current> {
+    src: RawSrc<'a>,
+    bufs: T::Bundle,
+    offset: O,
+}
+
+impl<'a, T: IoBufBundle> WriteVectored<'a, T> {
+    pub fn new(src: &'a impl IoSrc, bufs: T) -> Self {
+        Self {
+            src: src.raw_src(),
+            bufs: bufs.into_bundle(),
+            offset: Current,
+        }
+    }
+}
+
+impl<'a, T: IoBufBundle> WriteVectored<'a, T, At> {
+    pub fn new_at(src: &'a impl IoSrc, bufs: T, offset: usize) -> Self {
+        Self {
+            src: src.raw_src(),
+            bufs: bufs.into_bundle(),
+            offset: At(offset),
+        }
+    }
+}
+
+// SAFETY: the SQE references the iovec array, which the kernel copies during
+// submission so it lives in scratch, and the buffers, which live behind
+// `InFlight` and are handed over (boxed) on cancel
+unsafe impl<T: IoBufBundle, O: Offset> Op for WriteVectored<'_, T, O> {
+    fn prep(&mut self, sqe: &mut Sqe, _hints: &mut Hints, scratch: &Scratch) {
+        let iovecs = T::iovecs(&self.bufs);
+        let iov = scratch.alloc_slice_copy(iovecs.as_ref());
+        let off = self.offset.position();
+        sqe.prep_writev(self.src.raw_fd(), iov.cast(), iov.len() as u32, off);
+        sqe.add_flag(self.src.flags());
+    }
+
+    fn cancel(self) -> (Cancellation, bool) {
+        (Cancellation::boxed(self.bufs), true)
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
+}
+
+// SAFETY: the only ring-bound resource is the source, and a direct descriptor
+// of another ring just names a different file
+unsafe impl<T: IoBufBundle, O: Offset> AnyRing for WriteVectored<'_, T, O> {}
+
+// SAFETY: a plain write, one CQE
+unsafe impl<U: UringProxy, T: IoBufBundle, O: Offset> SingleOp<U> for WriteVectored<'_, T, O> {
+    type Output = (T, Result<usize, Errno>);
+
+    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+        // SAFETY: we got the CQE, so the kernel is done with the buffers
+        let bufs = unsafe { T::from_bundle(self.bufs) };
+        (bufs, expect_positive(&cqe))
     }
 }
 

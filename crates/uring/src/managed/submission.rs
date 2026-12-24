@@ -40,6 +40,11 @@ impl Scratch {
             .cast()
     }
 
+    /// Copy `s` into scratch, for e.g. an iovec array.
+    pub fn alloc_slice_copy<T: Copy>(&self, s: &[T]) -> *const [T] {
+        self.bump.alloc_slice_copy(s)
+    }
+
     pub(crate) fn reset(&mut self) {
         self.bump.reset();
     }
