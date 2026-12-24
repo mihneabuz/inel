@@ -157,6 +157,10 @@ fn assert_closed(ring: &TestRing, file: &TempFile) {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "scanning fds may hit sockets of other tests, which miri can't fstat"
+)]
 fn lost_result_closes_fd() {
     let ring = TestRing::new();
     let file = TempFile::new("lost_result_closes_fd");
@@ -165,6 +169,10 @@ fn lost_result_closes_fd() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "scanning fds may hit sockets of other tests, which miri can't fstat"
+)]
 fn dropped_before_completion_closes_fd() {
     let ring = TestRing::new();
     let file = TempFile::new("dropped_before_completion_closes_fd");
@@ -173,6 +181,10 @@ fn dropped_before_completion_closes_fd() {
 }
 
 #[test]
+#[cfg_attr(
+    miri,
+    ignore = "scanning fds may hit sockets of other tests, which miri can't fstat"
+)]
 fn ring_drop_closes_lost_fd() {
     let ring = TestRing::new();
     let file = TempFile::new("ring_drop_closes_lost_fd");

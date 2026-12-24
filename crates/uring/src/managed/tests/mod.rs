@@ -3,6 +3,7 @@ mod cancellation;
 mod completion;
 mod direct;
 mod fixed;
+mod net;
 mod open;
 mod read;
 mod select;

@@ -1,13 +1,16 @@
 use core::{
+    alloc::Layout,
     ffi::{CStr, c_char},
     mem::{self, ManuallyDrop},
     pin::Pin,
+    ptr,
     task::{Context, Poll, Waker},
 };
 
 use futures::{Stream, future::FusedFuture};
 
 use bumpalo::Bump;
+use rustix::net::addr::{SocketAddrArg, SocketAddrLen, SocketAddrOpaque, SocketAddrStorage};
 
 use crate::{
     managed::{
@@ -43,6 +46,23 @@ impl Scratch {
     /// Copy `s` into scratch, for e.g. an iovec array.
     pub fn alloc_slice_copy<T: Copy>(&self, s: &[T]) -> *const [T] {
         self.bump.alloc_slice_copy(s)
+    }
+
+    /// Copy the encoded socket address into scratch, for e.g. a connect.
+    pub fn alloc_sockaddr<A>(&self, addr: &A) -> (*const SocketAddrOpaque, SocketAddrLen)
+    where
+        A: SocketAddrArg,
+    {
+        // SAFETY: the closure only reads the `len` bytes behind `ptr`, during the call
+        unsafe {
+            addr.with_sockaddr(|ptr, len| {
+                let layout = Layout::from_size_align(len as usize, align_of::<SocketAddrStorage>())
+                    .expect("socket address too large");
+                let dst = self.bump.alloc_layout(layout).as_ptr();
+                ptr::copy_nonoverlapping(ptr.cast::<u8>(), dst, len as usize);
+                (dst.cast_const().cast(), len)
+            })
+        }
     }
 
     pub(crate) fn reset(&mut self) {

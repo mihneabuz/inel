@@ -19,8 +19,8 @@
 //!   the request: that must be read during submission, exactly like the
 //!   kernel, since the user side may free it as soon as `io_uring_enter`
 //!   returns (e.g. the managed layer's `Scratch` memory). This covers the
-//!   openat path, the timeout timespec and the readv/writev iovec array, and
-//!   will cover things like the connect sockaddr;
+//!   openat path, the timeout timespec, the readv/writev iovec array and the
+//!   bind/connect address;
 //! - consumed SQE slots are filled with garbage, so `prep_*` functions that
 //!   rely on stale fields fail with `-EINVAL`;
 //! - cancellation may return `-EALREADY` and let the request run to
@@ -42,7 +42,9 @@
 //! kernel thread and can be cancelled. Positioned I/O (any other offset) runs
 //! directly. Under miri, regular files must therefore use explicit offsets
 //! (miri can't poll them), and non-seekable fds must use offset `-1` (miri
-//! can't `pread` them).
+//! can't `pread` them). Socket requests also run non-blocking after readiness,
+//! since miri reports a host socket that was ever readable as readable for
+//! good (they spin until it really is).
 
 // The kernel state lock is deliberately held across whole sections.
 #![allow(clippy::significant_drop_tightening)]
@@ -73,6 +75,7 @@ use rustix::{
     fs::{self, Mode, OFlags},
     io::{self, Errno},
     io_uring::*,
+    net::{self, AddressFamily, Protocol, SocketAddrAny, SocketFlags, SocketType},
 };
 
 use super::{FILE_INDEX_ALLOC, TIMEOUT_MULTISHOT};
@@ -124,6 +127,10 @@ const SUPPORTED_SQE_FLAGS: IoringSqeFlags = IoringSqeFlags::ASYNC
     .union(IoringSqeFlags::BUFFER_SELECT);
 
 const SUPPORTED_SEND_FLAGS: u32 = RecvFlags::WAITALL.bits() | SendFlags::NOSIGNAL.bits();
+
+/// `SOCK_TYPE_MASK`: the socket type passed to `socket` may also carry flags.
+const SOCK_TYPE_MASK: u32 = 0xf;
+const SUPPORTED_SOCKET_FLAGS: SocketFlags = SocketFlags::CLOEXEC.union(SocketFlags::NONBLOCK);
 
 const SUPPORTED_TIMEOUT: IoringTimeoutFlags =
     TIMEOUT_MULTISHOT.union(IoringTimeoutFlags::ETIME_SUCCESS);
@@ -556,6 +563,62 @@ enum Op {
         buf: UserPtr,
         len: u32,
     },
+    Socket {
+        domain: AddressFamily,
+        ty: SocketType,
+        flags: SocketFlags,
+        protocol: Option<Protocol>,
+        /// Like [`Op::Openat`].
+        file_index: u32,
+    },
+    /// The address is copied at submission.
+    Bind {
+        fd: Resolved,
+        addr: SocketAddrAny,
+    },
+    Listen {
+        fd: Resolved,
+        backlog: i32,
+    },
+    /// The address is copied at submission. Blocks the kernel thread instead
+    /// of waiting for the connection to be established, which is fine for
+    /// loopback.
+    Connect {
+        fd: Resolved,
+        addr: SocketAddrAny,
+    },
+    /// Doesn't return the peer address.
+    Accept {
+        fd: Resolved,
+        flags: SocketFlags,
+        /// Like [`Op::Openat`].
+        file_index: u32,
+        /// Keeps accepting until an error.
+        multishot: bool,
+    },
+    /// Only `MSG_WAITALL` and `MSG_NOSIGNAL`, but a short send isn't retried.
+    Send {
+        fd: Resolved,
+        buf: UserPtr,
+        len: u32,
+        flags: u32,
+        /// The destination, copied at submission.
+        addr: Option<SocketAddrAny>,
+    },
+    /// No flags supported yet.
+    Recv {
+        fd: Resolved,
+        buf: UserPtr,
+        len: u32,
+        /// Like [`Op::Read`].
+        select: Option<u16>,
+        /// Keeps receiving (into a new buffer each time) until EOF or an error.
+        multishot: bool,
+    },
+    Shutdown {
+        fd: Resolved,
+        how: net::Shutdown,
+    },
 }
 
 /// The file a request works on. Direct descriptors are looked up when the
@@ -598,10 +661,11 @@ impl Op {
     /// read actually runs.
     fn issue(&self, state: &State) -> Result<(), Errno> {
         let (fd, read) = match self {
-            Self::Read { fd, .. } | Self::Readv { fd, .. } => (fd, true),
-            Self::Write { fd, .. } | Self::Writev { fd, .. } | Self::SendZc { fd, .. } => {
-                (fd, false)
-            }
+            Self::Read { fd, .. } | Self::Readv { fd, .. } | Self::Recv { fd, .. } => (fd, true),
+            Self::Write { fd, .. }
+            | Self::Writev { fd, .. }
+            | Self::SendZc { fd, .. }
+            | Self::Send { fd, .. } => (fd, false),
             _ => return Ok(()),
         };
 
@@ -612,8 +676,15 @@ impl Op {
         }
 
         // a multishot read can only wait on files that can be polled. Decided
-        // by file type, since miri can't epoll regular files.
-        if self.is_multishot() {
+        // by file type, since miri can't epoll regular files. Receives only
+        // work on sockets (which miri can't `fstat`) anyway.
+        if matches!(
+            self,
+            Self::Read {
+                multishot: true,
+                ..
+            }
+        ) {
             let file_type = fs::FileType::from_raw_mode(fs::fstat(fd.as_fd()?)?.st_mode);
             if matches!(
                 file_type,
@@ -624,6 +695,9 @@ impl Op {
         }
 
         if let Self::Read {
+            select: Some(bgid), ..
+        }
+        | Self::Recv {
             select: Some(bgid), ..
         } = *self
             && state.buf_rings.get(&bgid).and_then(BufRing::peek).is_none()
@@ -644,7 +718,19 @@ impl Op {
             Self::Write { fd, off, .. } | Self::Writev { fd, off, .. } if *off == u64::MAX => {
                 Some((fd, epoll::EventFlags::OUT))
             }
-            Self::SendZc { fd, .. } => Some((fd, epoll::EventFlags::OUT)),
+            Self::SendZc { fd, .. } | Self::Send { fd, .. } => Some((fd, epoll::EventFlags::OUT)),
+            Self::Recv { fd, .. } | Self::Accept { fd, .. } => Some((fd, epoll::EventFlags::IN)),
+            _ => None,
+        }
+    }
+
+    /// For requests that create a file, where it goes: 0 for a regular fd,
+    /// otherwise the direct descriptor slot plus one, or `FILE_INDEX_ALLOC`.
+    const fn file_index(&self) -> Option<u32> {
+        match *self {
+            Self::Openat { file_index, .. }
+            | Self::Socket { file_index, .. }
+            | Self::Accept { file_index, .. } => Some(file_index),
             _ => None,
         }
     }
@@ -653,6 +739,12 @@ impl Op {
         matches!(
             self,
             Self::Read {
+                multishot: true,
+                ..
+            } | Self::Recv {
+                multishot: true,
+                ..
+            } | Self::Accept {
                 multishot: true,
                 ..
             }
@@ -1157,6 +1249,14 @@ impl Kernel {
             IoringOp::Readv,
             IoringOp::Writev,
             IoringOp::SendZc,
+            IoringOp::Socket,
+            IoringOp::Bind,
+            IoringOp::Listen,
+            IoringOp::Connect,
+            IoringOp::Accept,
+            IoringOp::Send,
+            IoringOp::Recv,
+            IoringOp::Shutdown,
         ];
         if !known.iter().any(|op| *op as u8 == opcode) {
             return self.post(state, user_data, -Errno::INVAL.raw_os_error(), false);
@@ -1179,7 +1279,10 @@ impl Kernel {
         }
         // like the kernel, before the op's own checks
         if sqe.flags.contains(IoringSqeFlags::BUFFER_SELECT)
-            && !matches!(sqe.opcode, IoringOp::Read | IoringOp::ReadMultishot)
+            && !matches!(
+                sqe.opcode,
+                IoringOp::Read | IoringOp::ReadMultishot | IoringOp::Recv
+            )
         {
             return Err(Errno::OPNOTSUPP);
         }
@@ -1197,7 +1300,9 @@ impl Kernel {
 
             match sqe.opcode {
                 // ops that take no file
-                IoringOp::Nop | IoringOp::Timeout | IoringOp::AsyncCancel if fixed => {
+                IoringOp::Nop | IoringOp::Timeout | IoringOp::AsyncCancel | IoringOp::Socket
+                    if fixed =>
+                {
                     Err(Errno::INVAL)
                 }
 
@@ -1394,6 +1499,156 @@ impl Kernel {
                         UserPtr(addr)
                     };
                     Ok(Some(Op::SendZc { fd, buf, len }))
+                }
+
+                IoringOp::Socket => {
+                    if !addr.is_null() || op_flags != 0 || buf_index != 0 {
+                        return Err(Errno::INVAL);
+                    }
+                    let raw_ty = off as u32;
+                    let flags = SocketFlags::from_bits_retain(raw_ty & !SOCK_TYPE_MASK);
+                    if !SUPPORTED_SOCKET_FLAGS.contains(flags) {
+                        return Err(Errno::INVAL);
+                    }
+                    // direct descriptors can't be inherited anyway
+                    if file_index != 0 && flags.contains(SocketFlags::CLOEXEC) {
+                        return Err(Errno::INVAL);
+                    }
+                    Ok(Some(Op::Socket {
+                        domain: AddressFamily::from_raw(sqe.fd as u16),
+                        ty: SocketType::from_raw(raw_ty & SOCK_TYPE_MASK),
+                        flags,
+                        protocol: core::num::NonZeroU32::new(len).map(Protocol::from_raw),
+                        file_index,
+                    }))
+                }
+
+                IoringOp::Bind | IoringOp::Connect => {
+                    if len != 0 || buf_index != 0 || op_flags != 0 || file_index != 0 {
+                        return Err(Errno::INVAL);
+                    }
+                    let fd = state.resolve(sqe)?;
+                    // the kernel copies the address during submission
+                    let addr = read_sockaddr(addr, off)?;
+                    Ok(Some(match sqe.opcode {
+                        IoringOp::Bind => Op::Bind { fd, addr },
+                        _ => Op::Connect { fd, addr },
+                    }))
+                }
+
+                IoringOp::Listen => {
+                    if !addr.is_null() || off != 0 || buf_index != 0 || op_flags != 0 {
+                        return Err(Errno::INVAL);
+                    }
+                    if file_index != 0 {
+                        return Err(Errno::INVAL);
+                    }
+                    Ok(Some(Op::Listen {
+                        fd: state.resolve(sqe)?,
+                        backlog: len as i32,
+                    }))
+                }
+
+                IoringOp::Accept => {
+                    // no peer address or accept flags other than multishot
+                    // supported yet
+                    let multishot = IoringAcceptFlags::MULTISHOT.bits();
+                    let ioprio = sqe.ioprio.ioprio;
+                    if len != 0 || buf_index != 0 || ioprio & !multishot != 0 {
+                        return Err(Errno::INVAL);
+                    }
+                    let multishot = ioprio & multishot != 0;
+                    // each connection needs its own slot
+                    if multishot && file_index != 0 && file_index != FILE_INDEX_ALLOC {
+                        return Err(Errno::INVAL);
+                    }
+                    if !addr.is_null() || off != 0 {
+                        return Err(Errno::INVAL);
+                    }
+                    let flags = sqe.op_flags.accept_flags;
+                    if !SUPPORTED_SOCKET_FLAGS.contains(flags) {
+                        return Err(Errno::INVAL);
+                    }
+                    if file_index != 0 && flags.contains(SocketFlags::CLOEXEC) {
+                        return Err(Errno::INVAL);
+                    }
+                    Ok(Some(Op::Accept {
+                        fd: state.resolve(sqe)?,
+                        flags,
+                        file_index,
+                        multishot,
+                    }))
+                }
+
+                IoringOp::Send => {
+                    // no bundles or other flags
+                    let addr_len = sqe.splice_fd_in_or_file_index_or_addr_len.addr_len;
+                    if op_flags & !SUPPORTED_SEND_FLAGS != 0
+                        || sqe.ioprio.ioprio != 0
+                        || buf_index != 0
+                        || addr_len.__pad3[0] != 0
+                    {
+                        return Err(Errno::INVAL);
+                    }
+                    // the kernel copies the destination during submission
+                    let dest = sqe.off_or_addr2.addr2.ptr.cast::<u8>();
+                    let dest = if dest.is_null() {
+                        None
+                    } else {
+                        Some(read_sockaddr(dest, u64::from(addr_len.addr_len))?)
+                    };
+                    Ok(Some(Op::Send {
+                        fd: state.resolve(sqe)?,
+                        buf: UserPtr(addr),
+                        len,
+                        flags: op_flags,
+                        addr: dest,
+                    }))
+                }
+
+                IoringOp::Recv => {
+                    // no bundles or other flags
+                    let multishot = IoringRecvFlags::MULTISHOT.bits();
+                    let ioprio = sqe.ioprio.ioprio;
+                    if op_flags != 0 || ioprio & !multishot != 0 || off != 0 || file_index != 0 {
+                        return Err(Errno::INVAL);
+                    }
+                    let select = sqe.flags.contains(IoringSqeFlags::BUFFER_SELECT);
+                    let multishot = ioprio & multishot != 0;
+                    // a multishot receive picks a buffer for each one, up to
+                    // its whole size
+                    if multishot && (!select || len != 0) {
+                        return Err(Errno::INVAL);
+                    }
+                    if !select && buf_index != 0 {
+                        return Err(Errno::INVAL);
+                    }
+                    Ok(Some(Op::Recv {
+                        fd: state.resolve(sqe)?,
+                        buf: UserPtr(if select { ptr::null_mut() } else { addr }),
+                        len,
+                        select: select.then_some(buf_group),
+                        multishot,
+                    }))
+                }
+
+                IoringOp::Shutdown => {
+                    if off != 0 || !addr.is_null() || op_flags != 0 || buf_index != 0 {
+                        return Err(Errno::INVAL);
+                    }
+                    if file_index != 0 || sqe.addr3_or_cmd.addr3.addr3 != 0 {
+                        return Err(Errno::INVAL);
+                    }
+                    let how = match len {
+                        0 => net::Shutdown::Read,
+                        1 => net::Shutdown::Write,
+                        2 => net::Shutdown::Both,
+                        _ => return Err(Errno::INVAL),
+                    };
+                    Ok(Some(Op::Shutdown {
+                        fd: state.resolve(sqe)?,
+                        how,
+                    }))
                 }
 
                 IoringOp::ReadMultishot => {
@@ -1774,6 +2029,12 @@ impl Kernel {
             ref mut buf,
             ref mut len,
             ..
+        }
+        | Op::Recv {
+            select: Some(bgid),
+            ref mut buf,
+            ref mut len,
+            ..
         } = op
         {
             let Some(picked) = state.buf_rings.get(&bgid).and_then(BufRing::peek) else {
@@ -1799,22 +2060,34 @@ impl Kernel {
         let res = unsafe { execute(&op) };
 
         let mut state = self.lock();
-        let Some(req) = state.requests.get_mut(&id) else {
+        if !state.requests.contains_key(&id) {
             // discarded by shutdown
-            if let (Op::Openat { .. }, Ok(fd)) = (&op, res) {
+            if let (Some(_), Ok(fd)) = (op.file_index(), res) {
                 // SAFETY: just opened, and never handed out
                 drop(unsafe { OwnedFd::from_raw_fd(fd) });
             }
             return state;
+        }
+
+        // a direct descriptor is installed first: if that fails, so does the
+        // request (and a multishot one stops)
+        let res = match (op.file_index(), res) {
+            (Some(file_index), Ok(fd)) if file_index != 0 => {
+                // SAFETY: just opened, and never handed out
+                state.install(unsafe { OwnedFd::from_raw_fd(fd) }, file_index)
+            }
+            (_, res) => res,
         };
 
+        let req = state.requests.get_mut(&id).unwrap();
         match res {
             Err(Errno::AGAIN) if op.readiness().is_some() => {
                 req.status = Status::Queued;
                 state.ready.push(id);
             }
-            // more may follow: the request stays, waiting for data again
-            Ok(n) if n > 0 && op.is_multishot() => {
+            // more may follow: the request stays, waiting for data (or a
+            // connection) again. Only a read's 0 is final (EOF).
+            Ok(n) if op.is_multishot() && (n > 0 || op.file_index().is_some()) => {
                 let user_data = req.user_data;
                 req.status = Status::Queued;
                 req.rearmed = true;
@@ -1824,13 +2097,6 @@ impl Kernel {
             }
             res => {
                 let req = state.requests.remove(&id).unwrap();
-                let res = match (&op, res) {
-                    (&Op::Openat { file_index, .. }, Ok(fd)) if file_index != 0 => {
-                        // SAFETY: just opened, and never handed out
-                        state.install(unsafe { OwnedFd::from_raw_fd(fd) }, file_index)
-                    }
-                    (_, res) => res,
-                };
                 let res = res.unwrap_or_else(|err| -err.raw_os_error());
                 // a single read consumes the picked buffer even if it failed,
                 // the final CQE of a multishot one (EOF or an error) leaves it
@@ -2023,9 +2289,100 @@ unsafe fn execute(op: &Op) -> Result<i32, Errno> {
             let _ = core::hint::black_box(buf.iter().fold(0u8, |acc, b| acc ^ b));
             0
         }
+
+        Op::Socket {
+            domain,
+            ty,
+            flags,
+            protocol,
+            ..
+        } => {
+            return net::socket_with(domain, ty, flags, protocol).map(IntoRawFd::into_raw_fd);
+        }
+
+        Op::Bind { ref fd, ref addr } => {
+            net::bind(fd.as_fd()?, addr)?;
+            0
+        }
+
+        Op::Listen { ref fd, backlog } => {
+            net::listen(fd.as_fd()?, backlog)?;
+            0
+        }
+
+        Op::Connect { ref fd, ref addr } => {
+            net::connect(fd.as_fd()?, addr)?;
+            0
+        }
+
+        Op::Accept { ref fd, flags, .. } => {
+            return accept_nonblocking(fd.as_fd()?, flags).map(IntoRawFd::into_raw_fd);
+        }
+
+        // `MSG_WAITALL` only makes io_uring retry short sends, which the
+        // socket's send ignores
+        Op::Send {
+            ref fd,
+            buf,
+            len,
+            flags,
+            ref addr,
+        } => {
+            let flags = SendFlags::from_bits_retain(flags) & SendFlags::NOSIGNAL;
+            let flags = flags | SendFlags::DONTWAIT;
+            let (fd, buf) = (fd.as_fd()?, unsafe { user_slice(buf, len) }?);
+            match addr {
+                Some(addr) => net::sendto(fd, buf, flags, addr)?,
+                None => net::send(fd, buf, flags)?,
+            }
+        }
+
+        Op::Recv {
+            ref fd, buf, len, ..
+        } => {
+            let buf = unsafe { user_slice_mut::<MaybeUninit<u8>>(buf, len) }?;
+            net::recv(fd.as_fd()?, buf, RecvFlags::DONTWAIT)?.0.0.len()
+        }
+
+        Op::Shutdown { ref fd, how } => {
+            net::shutdown(fd.as_fd()?, how)?;
+            0
+        }
     };
 
     Ok(res as i32)
+}
+
+/// Copies the socket address of `len` bytes at `addr`, like the kernel's
+/// `move_addr_to_kernel`.
+///
+/// # Safety
+///
+/// `addr` must be valid for reads of `len` bytes.
+unsafe fn read_sockaddr(addr: *const u8, len: u64) -> Result<SocketAddrAny, Errno> {
+    if addr.is_null() {
+        return Err(Errno::FAULT);
+    }
+    // shorter than the family isn't any address
+    let len = usize::try_from(len).map_err(|_| Errno::INVAL)?;
+    if !(size_of::<u16>()..=size_of::<SocketAddrStorage>()).contains(&len) {
+        return Err(Errno::INVAL);
+    }
+    Ok(unsafe { SocketAddrAny::read(addr.cast(), len as SocketAddrLen) })
+}
+
+/// `accept4` that fails with `EAGAIN` instead of blocking. It has no per-call
+/// flag for that, so the listener is made non-blocking for the call, which the
+/// user could observe.
+fn accept_nonblocking(fd: BorrowedFd<'_>, flags: SocketFlags) -> Result<OwnedFd, Errno> {
+    let old = fs::fcntl_getfl(fd)?;
+    if old.contains(OFlags::NONBLOCK) {
+        return net::accept_with(fd, flags);
+    }
+    fs::fcntl_setfl(fd, old | OFlags::NONBLOCK)?;
+    let res = net::accept_with(fd, flags);
+    fs::fcntl_setfl(fd, old)?;
+    res
 }
 
 /// # Safety

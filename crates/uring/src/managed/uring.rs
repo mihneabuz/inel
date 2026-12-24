@@ -371,6 +371,8 @@ impl Uring {
 impl Drop for Uring {
     fn drop(&mut self) {
         self.clean_dead_sync();
+        // Do a non-blocking submit to flush cancels and detached ops.
+        let _ = self.ring.submit();
         let _ = self.ring.unregister_buffers();
         let _ = self.ring.unregister_files();
     }

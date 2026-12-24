@@ -6,6 +6,7 @@ use rustix::{
     fs::{CWD, Mode, OFlags},
     io::Errno,
     io_uring::{IoringSendFlags, RecvFlags, SendFlags},
+    net::{self, AddressFamily, Protocol, SocketFlags, SocketType, addr::SocketAddrArg},
 };
 
 use crate::{
@@ -761,5 +762,724 @@ impl<U: UringProxy> SingleOp<U> for OpenDirect<'_> {
         // SAFETY: the kernel allocated the slot for this op in `ring`'s table
         // (the one it ran on), and nothing else owns it
         Ok(unsafe { DirectFd::from_raw(slot as u32, ring.clone()) })
+    }
+}
+
+/// Creates a socket as a [`UringFd`], like `socket`/`socket_with`.
+pub struct Socket {
+    domain: AddressFamily,
+    ty: SocketType,
+    flags: SocketFlags,
+    protocol: Option<Protocol>,
+}
+
+impl Socket {
+    pub const fn new(domain: AddressFamily, ty: SocketType, protocol: Option<Protocol>) -> Self {
+        Self::with_flags(domain, ty, SocketFlags::empty(), protocol)
+    }
+
+    pub const fn with_flags(
+        domain: AddressFamily,
+        ty: SocketType,
+        flags: SocketFlags,
+        protocol: Option<Protocol>,
+    ) -> Self {
+        Self {
+            domain,
+            ty,
+            flags,
+            protocol,
+        }
+    }
+}
+
+// SAFETY: the SQE references no memory
+unsafe impl Op for Socket {
+    fn prep(&mut self, sqe: &mut Sqe, hints: &mut Hints, _scratch: &Scratch) {
+        let ty = SocketType::from_raw(self.ty.as_raw() | self.flags.bits());
+        sqe.prep_socket(self.domain, ty, self.protocol, 0);
+        hints.set_creates_raw_fd();
+    }
+}
+
+// SAFETY: holds no ring-bound resources
+unsafe impl AnyRing for Socket {}
+
+impl<U: UringProxy> SingleOp<U> for Socket {
+    type Output = Result<UringFd<U>, Errno>;
+
+    fn result(self, cqe: CompletionResult, ring: &U) -> Self::Output {
+        let fd = expect_positive(&cqe)?;
+        // SAFETY: the kernel just created the fd for this op, nothing else owns it
+        Ok(unsafe { UringFd::from_raw(fd as RawFd, ring.clone()) })
+    }
+}
+
+/// Creates a socket as a [`DirectFd`] in a slot the kernel picks.
+///
+/// Fails with `ENFILE` when the table is full, and with `EINVAL` for
+/// `SOCK_CLOEXEC` (direct descriptors aren't inherited anyway).
+pub struct SocketDirect {
+    domain: AddressFamily,
+    ty: SocketType,
+    flags: SocketFlags,
+    protocol: Option<Protocol>,
+}
+
+impl SocketDirect {
+    pub const fn new(domain: AddressFamily, ty: SocketType, protocol: Option<Protocol>) -> Self {
+        Self::with_flags(domain, ty, SocketFlags::empty(), protocol)
+    }
+
+    pub const fn with_flags(
+        domain: AddressFamily,
+        ty: SocketType,
+        flags: SocketFlags,
+        protocol: Option<Protocol>,
+    ) -> Self {
+        Self {
+            domain,
+            ty,
+            flags,
+            protocol,
+        }
+    }
+}
+
+// SAFETY: the SQE references no memory
+unsafe impl Op for SocketDirect {
+    fn prep(&mut self, sqe: &mut Sqe, hints: &mut Hints, _scratch: &Scratch) {
+        let ty = SocketType::from_raw(self.ty.as_raw() | self.flags.bits());
+        sqe.prep_socket_direct_alloc(self.domain, ty, self.protocol, 0);
+        hints.set_creates_direct_fd();
+    }
+}
+
+// SAFETY: holds no ring-bound resources
+unsafe impl AnyRing for SocketDirect {}
+
+impl<U: UringProxy> SingleOp<U> for SocketDirect {
+    type Output = Result<DirectFd<U>, Errno>;
+
+    fn result(self, cqe: CompletionResult, ring: &U) -> Self::Output {
+        let slot = expect_positive(&cqe)?;
+        // SAFETY: the kernel allocated the slot for this op in `ring`'s table
+        // (the one it ran on), and nothing else owns it
+        Ok(unsafe { DirectFd::from_raw(slot as u32, ring.clone()) })
+    }
+}
+
+/// Binds the socket to `addr`.
+pub struct Bind<'a, A: SocketAddrArg> {
+    src: RawSrc<'a>,
+    addr: &'a A,
+}
+
+impl<'a, A: SocketAddrArg> Bind<'a, A> {
+    pub fn new(src: &'a impl IoSrc, addr: &'a A) -> Self {
+        Self {
+            src: src.raw_src(),
+            addr,
+        }
+    }
+}
+
+// SAFETY: the SQE only references the address' copy in scratch, which the
+// kernel copies during submit, so the borrowed address only has to live for prep
+unsafe impl<A: SocketAddrArg> Op for Bind<'_, A> {
+    fn prep(&mut self, sqe: &mut Sqe, _hints: &mut Hints, scratch: &Scratch) {
+        let (addr, len) = scratch.alloc_sockaddr(self.addr);
+        sqe.prep_bind(self.src.raw_fd(), addr, len);
+        sqe.add_flag(self.src.flags());
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
+}
+
+// SAFETY: the only ring-bound resource is the source, and a direct descriptor
+// of another ring just names a different file
+unsafe impl<A: SocketAddrArg> AnyRing for Bind<'_, A> {}
+
+impl<U: UringProxy, A: SocketAddrArg> SingleOp<U> for Bind<'_, A> {
+    type Output = Result<(), Errno>;
+
+    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+        expect_positive(&cqe).map(drop)
+    }
+}
+
+/// Marks the socket as accepting connections, with up to `backlog` pending.
+pub struct Listen<'a> {
+    src: RawSrc<'a>,
+    backlog: i32,
+}
+
+impl<'a> Listen<'a> {
+    pub fn new(src: &'a impl IoSrc, backlog: i32) -> Self {
+        Self {
+            src: src.raw_src(),
+            backlog,
+        }
+    }
+}
+
+// SAFETY: the SQE references no memory
+unsafe impl Op for Listen<'_> {
+    fn prep(&mut self, sqe: &mut Sqe, _hints: &mut Hints, _scratch: &Scratch) {
+        sqe.prep_listen(self.src.raw_fd(), self.backlog);
+        sqe.add_flag(self.src.flags());
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
+}
+
+// SAFETY: the only ring-bound resource is the source, and a direct descriptor
+// of another ring just names a different file
+unsafe impl AnyRing for Listen<'_> {}
+
+impl<U: UringProxy> SingleOp<U> for Listen<'_> {
+    type Output = Result<(), Errno>;
+
+    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+        expect_positive(&cqe).map(drop)
+    }
+}
+
+/// Connects the socket to `addr`.
+pub struct Connect<'a, A: SocketAddrArg> {
+    src: RawSrc<'a>,
+    addr: &'a A,
+}
+
+impl<'a, A: SocketAddrArg> Connect<'a, A> {
+    pub fn new(src: &'a impl IoSrc, addr: &'a A) -> Self {
+        Self {
+            src: src.raw_src(),
+            addr,
+        }
+    }
+}
+
+// SAFETY: the SQE only references the address' copy in scratch, which the
+// kernel copies during submit, so the borrowed address only has to live for prep
+unsafe impl<A: SocketAddrArg> Op for Connect<'_, A> {
+    fn prep(&mut self, sqe: &mut Sqe, _hints: &mut Hints, scratch: &Scratch) {
+        let (addr, len) = scratch.alloc_sockaddr(self.addr);
+        sqe.prep_connect(self.src.raw_fd(), addr, len);
+        sqe.add_flag(self.src.flags());
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
+}
+
+// SAFETY: the only ring-bound resource is the source, and a direct descriptor
+// of another ring just names a different file
+unsafe impl<A: SocketAddrArg> AnyRing for Connect<'_, A> {}
+
+impl<U: UringProxy, A: SocketAddrArg> SingleOp<U> for Connect<'_, A> {
+    type Output = Result<(), Errno>;
+
+    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+        expect_positive(&cqe).map(drop)
+    }
+}
+
+/// Accepts a connection on a listening socket, as a [`UringFd`], like
+/// `accept`/`accept_with`.
+///
+/// The peer address isn't returned: the kernel writes it when the op runs, so
+/// it would need memory that outlives a cancelled op. `getpeername` has it.
+pub struct Accept<'a> {
+    src: RawSrc<'a>,
+    flags: SocketFlags,
+}
+
+impl<'a> Accept<'a> {
+    pub fn new(src: &'a impl IoSrc) -> Self {
+        Self::with_flags(src, SocketFlags::empty())
+    }
+
+    pub fn with_flags(src: &'a impl IoSrc, flags: SocketFlags) -> Self {
+        Self {
+            src: src.raw_src(),
+            flags,
+        }
+    }
+}
+
+// SAFETY: the SQE references no memory
+unsafe impl Op for Accept<'_> {
+    fn prep(&mut self, sqe: &mut Sqe, hints: &mut Hints, _scratch: &Scratch) {
+        let (addr, len) = (ptr::null_mut(), ptr::null_mut());
+        sqe.prep_accept(self.src.raw_fd(), addr, len, self.flags);
+        sqe.add_flag(self.src.flags());
+        hints.set_creates_raw_fd();
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
+}
+
+// SAFETY: the only ring-bound resource is the source, and a direct descriptor
+// of another ring just names a different file
+unsafe impl AnyRing for Accept<'_> {}
+
+impl<U: UringProxy> SingleOp<U> for Accept<'_> {
+    type Output = Result<UringFd<U>, Errno>;
+
+    fn result(self, cqe: CompletionResult, ring: &U) -> Self::Output {
+        let fd = expect_positive(&cqe)?;
+        // SAFETY: the kernel just created the fd for this op, nothing else owns it
+        Ok(unsafe { UringFd::from_raw(fd as RawFd, ring.clone()) })
+    }
+}
+
+/// Accepts a connection on a listening socket, as a [`DirectFd`] in a slot the
+/// kernel picks.
+///
+/// Like [`Accept`], the peer address isn't returned. Fails with `ENFILE` when
+/// the table is full, and with `EINVAL` for `SOCK_CLOEXEC`.
+pub struct AcceptDirect<'a> {
+    src: RawSrc<'a>,
+    flags: SocketFlags,
+}
+
+impl<'a> AcceptDirect<'a> {
+    pub fn new(src: &'a impl IoSrc) -> Self {
+        Self::with_flags(src, SocketFlags::empty())
+    }
+
+    pub fn with_flags(src: &'a impl IoSrc, flags: SocketFlags) -> Self {
+        Self {
+            src: src.raw_src(),
+            flags,
+        }
+    }
+}
+
+// SAFETY: the SQE references no memory
+unsafe impl Op for AcceptDirect<'_> {
+    fn prep(&mut self, sqe: &mut Sqe, hints: &mut Hints, _scratch: &Scratch) {
+        let (addr, len) = (ptr::null_mut(), ptr::null_mut());
+        let (fd, flags) = (self.src.raw_fd(), self.flags);
+        sqe.prep_accept_direct(fd, addr, len, flags, FILE_INDEX_ALLOC);
+        sqe.add_flag(self.src.flags());
+        hints.set_creates_direct_fd();
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
+}
+
+// SAFETY: a direct descriptor source of another ring just names a different
+// file, and the accepted one is created in the ring the op runs on
+unsafe impl AnyRing for AcceptDirect<'_> {}
+
+impl<U: UringProxy> SingleOp<U> for AcceptDirect<'_> {
+    type Output = Result<DirectFd<U>, Errno>;
+
+    fn result(self, cqe: CompletionResult, ring: &U) -> Self::Output {
+        let slot = expect_positive(&cqe)?;
+        // SAFETY: the kernel allocated the slot for this op in `ring`'s table
+        // (the one it ran on), and nothing else owns it
+        Ok(unsafe { DirectFd::from_raw(slot as u32, ring.clone()) })
+    }
+}
+
+/// The multishot variant of [`Accept`]: a stream of accepted connections, as
+/// [`UringFd`]s, from a single submission.
+///
+/// The stream ends after the first error. Connections accepted but not taken
+/// out when the stream is dropped are closed.
+pub struct AcceptMulti<'a> {
+    src: RawSrc<'a>,
+    flags: SocketFlags,
+}
+
+impl<'a> AcceptMulti<'a> {
+    pub fn new(src: &'a impl IoSrc) -> Self {
+        Self::with_flags(src, SocketFlags::empty())
+    }
+
+    pub fn with_flags(src: &'a impl IoSrc, flags: SocketFlags) -> Self {
+        Self {
+            src: src.raw_src(),
+            flags,
+        }
+    }
+}
+
+// SAFETY: the SQE references no memory
+unsafe impl Op for AcceptMulti<'_> {
+    fn prep(&mut self, sqe: &mut Sqe, hints: &mut Hints, _scratch: &Scratch) {
+        let (addr, len) = (ptr::null_mut(), ptr::null_mut());
+        sqe.prep_multishot_accept(self.src.raw_fd(), addr, len, self.flags);
+        sqe.add_flag(self.src.flags());
+        hints.set_creates_raw_fd();
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
+}
+
+// SAFETY: the only ring-bound resource is the source, and a direct descriptor
+// of another ring just names a different file
+unsafe impl AnyRing for AcceptMulti<'_> {}
+
+impl<U: UringProxy> MultiOp<U> for AcceptMulti<'_> {
+    type Output = Result<UringFd<U>, Errno>;
+
+    fn result(&mut self, cqe: CompletionResult, ring: &U) -> Option<Self::Output> {
+        let res = expect_positive(&cqe).map(|fd| {
+            // SAFETY: the kernel just created the fd for this op, nothing else owns it
+            unsafe { UringFd::from_raw(fd as RawFd, ring.clone()) }
+        });
+        Some(res)
+    }
+}
+
+/// The multishot variant of [`AcceptDirect`]: a stream of accepted
+/// connections, as [`DirectFd`]s in slots the kernel picks, from a single
+/// submission.
+///
+/// The stream ends after the first error, which includes `ENFILE` when the
+/// table is full. Fails with `EINVAL` for `SOCK_CLOEXEC`. Connections accepted but not taken out when the stream is
+/// dropped are closed.
+pub struct AcceptDirectMulti<'a> {
+    src: RawSrc<'a>,
+    flags: SocketFlags,
+}
+
+impl<'a> AcceptDirectMulti<'a> {
+    pub fn new(src: &'a impl IoSrc) -> Self {
+        Self::with_flags(src, SocketFlags::empty())
+    }
+
+    pub fn with_flags(src: &'a impl IoSrc, flags: SocketFlags) -> Self {
+        Self {
+            src: src.raw_src(),
+            flags,
+        }
+    }
+}
+
+// SAFETY: the SQE references no memory
+unsafe impl Op for AcceptDirectMulti<'_> {
+    fn prep(&mut self, sqe: &mut Sqe, hints: &mut Hints, _scratch: &Scratch) {
+        let (addr, len) = (ptr::null_mut(), ptr::null_mut());
+        sqe.prep_multishot_accept_direct(self.src.raw_fd(), addr, len, self.flags);
+        sqe.add_flag(self.src.flags());
+        hints.set_creates_direct_fd();
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
+}
+
+// SAFETY: a direct descriptor source of another ring just names a different
+// file, and the accepted ones are created in the ring the op runs on
+unsafe impl AnyRing for AcceptDirectMulti<'_> {}
+
+impl<U: UringProxy> MultiOp<U> for AcceptDirectMulti<'_> {
+    type Output = Result<DirectFd<U>, Errno>;
+
+    fn result(&mut self, cqe: CompletionResult, ring: &U) -> Option<Self::Output> {
+        let res = expect_positive(&cqe).map(|slot| {
+            // SAFETY: the kernel allocated the slot for this op in `ring`'s
+            // table (the one it ran on), and nothing else owns it
+            unsafe { DirectFd::from_raw(slot as u32, ring.clone()) }
+        });
+        Some(res)
+    }
+}
+
+/// Sends a buffer on a connected socket, like `send`.
+pub struct Send<'a, B: IoBuf> {
+    src: RawSrc<'a>,
+    buf: InFlight<B>,
+    flags: SendFlags,
+}
+
+impl<'a, B: IoBuf> Send<'a, B> {
+    pub fn new(src: &'a impl IoSrc, buf: B) -> Self {
+        Self::with_flags(src, buf, SendFlags::empty())
+    }
+
+    pub fn with_flags(src: &'a impl IoSrc, buf: B, flags: SendFlags) -> Self {
+        Self {
+            src: src.raw_src(),
+            buf: InFlight::new(buf),
+            flags,
+        }
+    }
+}
+
+// SAFETY: the SQE only references the buffer, which lives behind `InFlight`
+// and is handed over on cancel
+unsafe impl<B: IoBuf> Op for Send<'_, B> {
+    fn prep(&mut self, sqe: &mut Sqe, _hints: &mut Hints, _scratch: &Scratch) {
+        let (ptr, len) = self.buf.raw_buf();
+        let len = len.min(u32::MAX as usize);
+        sqe.prep_send(self.src.raw_fd(), ptr, len, self.flags);
+        sqe.add_flag(self.src.flags());
+    }
+
+    fn cancel(self) -> (Cancellation, bool) {
+        (self.buf.into_cancel(), true)
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
+}
+
+// SAFETY: the only ring-bound resource is the source, and a direct descriptor
+// of another ring just names a different file
+unsafe impl<B: IoBuf> AnyRing for Send<'_, B> {}
+
+impl<U: UringProxy, B: IoBuf> SingleOp<U> for Send<'_, B> {
+    type Output = (B, Result<usize, Errno>);
+
+    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+        // SAFETY: we got the CQE, so the kernel is done with the buffer
+        let buf = unsafe { self.buf.into_inner() };
+        (buf, expect_positive(&cqe))
+    }
+}
+
+/// Receives into a buffer from a connected socket, like `recv`. A result of 0
+/// means the peer shut down its side (or the buffer was empty).
+pub struct Recv<'a, B: IoBufMut> {
+    src: RawSrc<'a>,
+    buf: InFlight<B>,
+    flags: RecvFlags,
+}
+
+impl<'a, B: IoBufMut> Recv<'a, B> {
+    pub fn new(src: &'a impl IoSrc, buf: B) -> Self {
+        Self::with_flags(src, buf, RecvFlags::empty())
+    }
+
+    pub fn with_flags(src: &'a impl IoSrc, buf: B, flags: RecvFlags) -> Self {
+        Self {
+            src: src.raw_src(),
+            buf: InFlight::new(buf),
+            flags,
+        }
+    }
+}
+
+// SAFETY: the SQE only references the buffer, which lives behind `InFlight`
+// and is handed over on cancel
+unsafe impl<B: IoBufMut> Op for Recv<'_, B> {
+    fn prep(&mut self, sqe: &mut Sqe, _hints: &mut Hints, _scratch: &Scratch) {
+        let (ptr, len) = self.buf.raw_buf_mut();
+        let len = len.min(u32::MAX as usize);
+        sqe.prep_recv(self.src.raw_fd(), ptr, len, self.flags);
+        sqe.add_flag(self.src.flags());
+    }
+
+    fn cancel(self) -> (Cancellation, bool) {
+        (self.buf.into_cancel(), true)
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
+}
+
+// SAFETY: the only ring-bound resource is the source, and a direct descriptor
+// of another ring just names a different file
+unsafe impl<B: IoBufMut> AnyRing for Recv<'_, B> {}
+
+impl<U: UringProxy, B: IoBufMut> SingleOp<U> for Recv<'_, B> {
+    type Output = (B, Result<usize, Errno>);
+
+    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+        let res = expect_positive(&cqe);
+        // SAFETY: we got the CQE, so the kernel is done with the buffer
+        let buf = match res {
+            Ok(n) => unsafe { self.buf.into_inner_init(n) },
+            Err(_) => unsafe { self.buf.into_inner() },
+        };
+        (buf, res)
+    }
+}
+
+/// Sends a buffer to `addr`, like `sendto`, for unconnected (datagram)
+/// sockets.
+pub struct SendTo<'a, B: IoBuf, A: SocketAddrArg> {
+    src: RawSrc<'a>,
+    buf: InFlight<B>,
+    addr: &'a A,
+    flags: SendFlags,
+}
+
+impl<'a, B: IoBuf, A: SocketAddrArg> SendTo<'a, B, A> {
+    pub fn new(src: &'a impl IoSrc, buf: B, addr: &'a A) -> Self {
+        Self::with_flags(src, buf, addr, SendFlags::empty())
+    }
+
+    pub fn with_flags(src: &'a impl IoSrc, buf: B, addr: &'a A, flags: SendFlags) -> Self {
+        Self {
+            src: src.raw_src(),
+            buf: InFlight::new(buf),
+            addr,
+            flags,
+        }
+    }
+}
+
+// SAFETY: the SQE references the buffer, which lives behind `InFlight` and is
+// handed over on cancel, and the address' copy in scratch, which the kernel
+// copies during submit, so the borrowed address only has to live for prep
+unsafe impl<B: IoBuf, A: SocketAddrArg> Op for SendTo<'_, B, A> {
+    fn prep(&mut self, sqe: &mut Sqe, _hints: &mut Hints, scratch: &Scratch) {
+        let (ptr, len) = self.buf.raw_buf();
+        let len = len.min(u32::MAX as usize);
+        let (addr, addr_len) = scratch.alloc_sockaddr(self.addr);
+        sqe.prep_sendto(self.src.raw_fd(), ptr, len, self.flags, addr, addr_len);
+        sqe.add_flag(self.src.flags());
+    }
+
+    fn cancel(self) -> (Cancellation, bool) {
+        (self.buf.into_cancel(), true)
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
+}
+
+// SAFETY: the only ring-bound resource is the source, and a direct descriptor
+// of another ring just names a different file
+unsafe impl<B: IoBuf, A: SocketAddrArg> AnyRing for SendTo<'_, B, A> {}
+
+impl<U: UringProxy, B: IoBuf, A: SocketAddrArg> SingleOp<U> for SendTo<'_, B, A> {
+    type Output = (B, Result<usize, Errno>);
+
+    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+        // SAFETY: we got the CQE, so the kernel is done with the buffer
+        let buf = unsafe { self.buf.into_inner() };
+        (buf, expect_positive(&cqe))
+    }
+}
+
+/// The multishot, buffer select variant of [`Recv`]: a stream of buffers
+/// picked from `pool`, one per receive, for as long as data keeps arriving.
+///
+/// The stream ends when the peer shuts down its side, or after the first
+/// error. Running out of buffers is an error too (`ENOBUFS`), after which a
+/// new receive has to be submitted.
+///
+/// Holds its own handle to the pool, like [`ReadSelect`]. Buffers received but
+/// not taken out when the stream is dropped go back to the pool. Also like
+/// [`ReadSelect`], it has to be run with [`Op::run_on_unchecked`].
+pub struct RecvMulti<'a> {
+    src: RawSrc<'a>,
+    pool: SelectPool,
+    flags: RecvFlags,
+}
+
+impl<'a> RecvMulti<'a> {
+    pub fn new(src: &'a impl IoSrc, pool: &SelectPool) -> Self {
+        Self::with_flags(src, pool, RecvFlags::empty())
+    }
+
+    pub fn with_flags(src: &'a impl IoSrc, pool: &SelectPool, flags: RecvFlags) -> Self {
+        Self {
+            src: src.raw_src(),
+            pool: pool.clone(),
+            flags,
+        }
+    }
+}
+
+// SAFETY: the SQE references no memory, the kernel picks a buffer from the
+// pool, whose handle is handed over on cancel
+unsafe impl Op for RecvMulti<'_> {
+    fn prep(&mut self, sqe: &mut Sqe, hints: &mut Hints, _scratch: &Scratch) {
+        // a length of 0 receives up to the size of the picked buffer
+        sqe.prep_recv_multishot(self.src.raw_fd(), ptr::null_mut(), 0, self.flags);
+        sqe.buffer_select(self.pool.gid().get());
+        sqe.add_flag(self.src.flags());
+        hints.set_used_group_id(self.pool.gid());
+    }
+
+    fn cancel(self) -> (Cancellation, bool) {
+        (self.pool.into_cancel(), true)
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid) && self.pool.matches(uid)
+    }
+}
+
+impl<U: UringProxy> MultiOp<U> for RecvMulti<'_> {
+    type Output = Result<SelectBuf, Errno>;
+
+    fn result(&mut self, cqe: CompletionResult, _: &U) -> Option<Self::Output> {
+        match (expect_positive(&cqe), cqe.buffer_id()) {
+            // SAFETY: the kernel is done with the buffer and wrote exactly n bytes
+            (Ok(n), Some(bid)) => Some(Ok(unsafe { self.pool.clone().take(bid, n as u32) })),
+            // the peer shut down, the final CQE carries no buffer
+            (Ok(0), None) => None,
+            (Err(err), None) => Some(Err(err)),
+            (Err(err), Some(bid)) => {
+                // SAFETY: the bid comes from this CQE, and 0 bytes are always initialized
+                drop(unsafe { self.pool.clone().take(bid, 0) });
+                Some(Err(err))
+            }
+            (Ok(_), None) => unreachable!("buffer select recv completed without a buffer"),
+        }
+    }
+}
+
+/// Shuts down part of a full-duplex connection, like `shutdown`.
+pub struct Shutdown<'a> {
+    src: RawSrc<'a>,
+    how: net::Shutdown,
+}
+
+impl<'a> Shutdown<'a> {
+    pub fn new(src: &'a impl IoSrc, how: net::Shutdown) -> Self {
+        Self {
+            src: src.raw_src(),
+            how,
+        }
+    }
+}
+
+// SAFETY: the SQE references no memory
+unsafe impl Op for Shutdown<'_> {
+    fn prep(&mut self, sqe: &mut Sqe, _hints: &mut Hints, _scratch: &Scratch) {
+        sqe.prep_shutdown(self.src.raw_fd(), self.how);
+        sqe.add_flag(self.src.flags());
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
+}
+
+// SAFETY: the only ring-bound resource is the source, and a direct descriptor
+// of another ring just names a different file
+unsafe impl AnyRing for Shutdown<'_> {}
+
+impl<U: UringProxy> SingleOp<U> for Shutdown<'_> {
+    type Output = Result<(), Errno>;
+
+    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+        expect_positive(&cqe).map(drop)
     }
 }
