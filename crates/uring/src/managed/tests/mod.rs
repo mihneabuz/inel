@@ -7,6 +7,7 @@ mod open;
 mod read;
 mod select;
 mod select_multi;
+mod send_zc;
 mod shutdown;
 mod submission;
 mod vectored;
@@ -196,8 +197,7 @@ unsafe impl Op for Nop {
 // SAFETY: holds no ring-bound resources
 unsafe impl AnyRing for Nop {}
 
-// SAFETY: never multishot
-unsafe impl<U: UringProxy> SingleOp<U> for Nop {
+impl<U: UringProxy> SingleOp<U> for Nop {
     type Output = i32;
     fn result(self, cqe: CompletionResult, _: &U) -> i32 {
         cqe.result()
@@ -238,8 +238,7 @@ unsafe impl Op for OwnedOp {
 // SAFETY: holds no ring-bound resources
 unsafe impl AnyRing for OwnedOp {}
 
-// SAFETY: never multishot
-unsafe impl<U: UringProxy> SingleOp<U> for OwnedOp {
+impl<U: UringProxy> SingleOp<U> for OwnedOp {
     type Output = ();
     fn result(self, _: CompletionResult, _: &U) {}
 }
@@ -285,8 +284,7 @@ unsafe impl Op for Timeout {
 // SAFETY: holds no ring-bound resources
 unsafe impl AnyRing for Timeout {}
 
-// SAFETY: never multishot
-unsafe impl<U: UringProxy> SingleOp<U> for Timeout {
+impl<U: UringProxy> SingleOp<U> for Timeout {
     type Output = i32;
     fn result(self, cqe: CompletionResult, _: &U) -> i32 {
         cqe.result()
@@ -332,6 +330,11 @@ pub fn ok(res: i32) -> CompletionResult {
 
 pub fn ok_more(res: i32) -> CompletionResult {
     CompletionResult::raw(res, rustix::io_uring::IoringCqeFlags::MORE)
+}
+
+/// The notification of a zero-copy send.
+pub fn notif() -> CompletionResult {
+    CompletionResult::raw(0, rustix::io_uring::IoringCqeFlags::NOTIF)
 }
 
 pub struct DropFlag(Arc<AtomicBool>);

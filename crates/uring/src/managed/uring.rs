@@ -212,8 +212,7 @@ impl Uring {
         O: SingleOp<U>,
     {
         self.assert_matches(op);
-        // SAFETY: guaranteed by the `SingleOp` impl
-        let mut key = unsafe { self.comp.insert_single(waker) };
+        let mut key = self.comp.insert_single(waker);
         self.prep(op, &mut key);
         key
     }

@@ -5,6 +5,7 @@ use rustix::{
     fd::{AsRawFd, RawFd},
     fs::{CWD, Mode, OFlags},
     io::Errno,
+    io_uring::{IoringSendFlags, RecvFlags, SendFlags},
 };
 
 use crate::{
@@ -112,8 +113,7 @@ unsafe impl<B: IoBufMut, O: Offset> Op for Read<'_, B, O> {
 // of another ring just names a different file
 unsafe impl<B: IoBufMut, O: Offset> AnyRing for Read<'_, B, O> {}
 
-// SAFETY: a plain read, one CQE
-unsafe impl<U: UringProxy, B: IoBufMut, O: Offset> SingleOp<U> for Read<'_, B, O> {
+impl<U: UringProxy, B: IoBufMut, O: Offset> SingleOp<U> for Read<'_, B, O> {
     type Output = (B, Result<usize, Errno>);
 
     fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
@@ -176,8 +176,7 @@ unsafe impl<B: IoBuf, O: Offset> Op for Write<'_, B, O> {
 // of another ring just names a different file
 unsafe impl<B: IoBuf, O: Offset> AnyRing for Write<'_, B, O> {}
 
-// SAFETY: a plain write, one CQE
-unsafe impl<U: UringProxy, B: IoBuf, O: Offset> SingleOp<U> for Write<'_, B, O> {
+impl<U: UringProxy, B: IoBuf, O: Offset> SingleOp<U> for Write<'_, B, O> {
     type Output = (B, Result<usize, Errno>);
 
     fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
@@ -243,8 +242,7 @@ unsafe impl<T: IoBufBundleMut, O: Offset> Op for ReadVectored<'_, T, O> {
 // of another ring just names a different file
 unsafe impl<T: IoBufBundleMut, O: Offset> AnyRing for ReadVectored<'_, T, O> {}
 
-// SAFETY: a plain read, one CQE
-unsafe impl<U: UringProxy, T: IoBufBundleMut, O: Offset> SingleOp<U> for ReadVectored<'_, T, O> {
+impl<U: UringProxy, T: IoBufBundleMut, O: Offset> SingleOp<U> for ReadVectored<'_, T, O> {
     type Output = (T, Result<usize, Errno>);
 
     fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
@@ -311,8 +309,7 @@ unsafe impl<T: IoBufBundle, O: Offset> Op for WriteVectored<'_, T, O> {
 // of another ring just names a different file
 unsafe impl<T: IoBufBundle, O: Offset> AnyRing for WriteVectored<'_, T, O> {}
 
-// SAFETY: a plain write, one CQE
-unsafe impl<U: UringProxy, T: IoBufBundle, O: Offset> SingleOp<U> for WriteVectored<'_, T, O> {
+impl<U: UringProxy, T: IoBufBundle, O: Offset> SingleOp<U> for WriteVectored<'_, T, O> {
     type Output = (T, Result<usize, Errno>);
 
     fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
@@ -375,10 +372,7 @@ unsafe impl<B: IoBufFixed + IoBufMut, O: Offset> Op for ReadFixed<'_, B, O> {
 // registered at its index in the ring it runs on
 unsafe impl<B: IoBufFixed + IoBufMut, O: Offset> AnyRing for ReadFixed<'_, B, O> {}
 
-// SAFETY: a plain read, one CQE
-unsafe impl<U: UringProxy, B: IoBufFixed + IoBufMut, O: Offset> SingleOp<U>
-    for ReadFixed<'_, B, O>
-{
+impl<U: UringProxy, B: IoBufFixed + IoBufMut, O: Offset> SingleOp<U> for ReadFixed<'_, B, O> {
     type Output = (B, Result<usize, Errno>);
 
     fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
@@ -445,14 +439,84 @@ unsafe impl<B: IoBufFixed + IoBuf, O: Offset> Op for WriteFixed<'_, B, O> {
 // registered at its index in the ring it runs on
 unsafe impl<B: IoBufFixed + IoBuf, O: Offset> AnyRing for WriteFixed<'_, B, O> {}
 
-// SAFETY: a plain write, one CQE
-unsafe impl<U: UringProxy, B: IoBufFixed + IoBuf, O: Offset> SingleOp<U> for WriteFixed<'_, B, O> {
+impl<U: UringProxy, B: IoBufFixed + IoBuf, O: Offset> SingleOp<U> for WriteFixed<'_, B, O> {
     type Output = (B, Result<usize, Errno>);
 
     fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
         // SAFETY: we got the CQE, so the kernel is done with the buffer
         let buf = unsafe { self.buf.into_inner() };
         (buf, expect_positive(&cqe))
+    }
+}
+
+/// `MSG_WAITALL` makes the kernel retry a short send on stream sockets, and
+/// `MSG_NOSIGNAL` reports a closed peer as `EPIPE` instead of raising `SIGPIPE`.
+const SEND_ZC_FLAGS: SendFlags =
+    SendFlags::from_bits_retain(RecvFlags::WAITALL.bits() | SendFlags::NOSIGNAL.bits());
+
+/// A zero-copy send from a fixed buffer.
+///
+/// The send completes once the data is queued, but the kernel may read the
+/// buffer until the network stack is done with it (for TCP, until the data is
+/// acknowledged). So the buffer is given up: it is released (back to its pool)
+/// only once the kernel posts the notification that it no longer uses it.
+///
+/// Stream sockets retry until the whole buffer is sent, so a short send means
+/// the connection failed. Some paths (loopback, devices without scatter-gather
+/// or checksum offload) copy anyway, and unix sockets don't support it at all.
+pub struct SendZc<'a, B: IoBufFixed + IoBuf> {
+    src: RawSrc<'a>,
+    buf: InFlight<B>,
+}
+
+impl<'a, B: IoBufFixed + IoBuf> SendZc<'a, B> {
+    pub fn new(src: &'a impl IoSrc, buf: B) -> Self {
+        Self {
+            src: src.raw_src(),
+            buf: InFlight::new(buf),
+        }
+    }
+}
+
+// SAFETY: the SQE only references the buffer, which lives behind `InFlight` and
+// is handed over on cancel, or after a result with more to come;
+// `IoBufFixed` keeps it inside its slot
+unsafe impl<B: IoBufFixed + IoBuf> Op for SendZc<'_, B> {
+    fn prep(&mut self, sqe: &mut Sqe, _hints: &mut Hints, _scratch: &Scratch) {
+        let slot = self.buf.raw_fixed_slot();
+        let (ptr, len) = self.buf.raw_buf();
+        let fd = self.src.raw_fd();
+        let zc_flags = IoringSendFlags::empty();
+        sqe.prep_send_zc_fixed(fd, ptr, len, SEND_ZC_FLAGS, zc_flags, slot);
+        sqe.add_flag(self.src.flags());
+    }
+
+    fn cancel(self) -> (Cancellation, bool) {
+        (self.buf.into_cancel(), true)
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid)
+    }
+}
+
+// SAFETY: a direct descriptor of another ring just names a different file, and
+// the kernel fails the op with `EFAULT` unless the buffer lies within the one
+// registered at its index in the ring it runs on
+unsafe impl<B: IoBufFixed + IoBuf> AnyRing for SendZc<'_, B> {}
+
+impl<U: UringProxy, B: IoBufFixed + IoBuf> SingleOp<U> for SendZc<'_, B> {
+    type Output = Result<usize, Errno>;
+
+    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+        // SAFETY: no notification follows (or it was merged in), so the kernel
+        // is done with the buffer
+        drop(unsafe { self.buf.into_inner() });
+        expect_positive(&cqe)
+    }
+
+    fn result_more(&mut self, cqe: CompletionResult) -> Self::Output {
+        expect_positive(&cqe)
     }
 }
 
@@ -516,8 +580,7 @@ unsafe impl<O: Offset> Op for ReadSelect<'_, O> {
     }
 }
 
-// SAFETY: a plain (not multishot) read, one CQE
-unsafe impl<U: UringProxy, O: Offset> SingleOp<U> for ReadSelect<'_, O> {
+impl<U: UringProxy, O: Offset> SingleOp<U> for ReadSelect<'_, O> {
     type Output = Result<SelectBuf, Errno>;
 
     fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
@@ -641,8 +704,7 @@ unsafe impl Op for Open<'_> {
 // SAFETY: holds no ring-bound resources
 unsafe impl AnyRing for Open<'_> {}
 
-// SAFETY: a plain open, one CQE
-unsafe impl<U: UringProxy> SingleOp<U> for Open<'_> {
+impl<U: UringProxy> SingleOp<U> for Open<'_> {
     type Output = Result<UringFd<U>, Errno>;
 
     fn result(self, cqe: CompletionResult, ring: &U) -> Self::Output {
@@ -691,8 +753,7 @@ unsafe impl Op for OpenDirect<'_> {
 // SAFETY: holds no ring-bound resources
 unsafe impl AnyRing for OpenDirect<'_> {}
 
-// SAFETY: a plain open, one CQE
-unsafe impl<U: UringProxy> SingleOp<U> for OpenDirect<'_> {
+impl<U: UringProxy> SingleOp<U> for OpenDirect<'_> {
     type Output = Result<DirectFd<U>, Errno>;
 
     fn result(self, cqe: CompletionResult, ring: &U) -> Self::Output {

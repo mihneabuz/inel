@@ -24,7 +24,10 @@
 //! - consumed SQE slots are filled with garbage, so `prep_*` functions that
 //!   rely on stale fields fail with `-EINVAL`;
 //! - cancellation may return `-EALREADY` and let the request run to
-//!   completion anyway.
+//!   completion anyway;
+//! - zero-copy sends post their notification as a separate request, which
+//!   reads the buffer once more when it runs, so releasing the buffer before
+//!   the notification is reported as a race.
 //!
 //! Randomness comes from `INEL_FAKE_SEED`. Miri hides the host environment,
 //! so forward it:
@@ -119,6 +122,8 @@ const SUPPORTED_SQE_FLAGS: IoringSqeFlags = IoringSqeFlags::ASYNC
     .union(IoringSqeFlags::FIXED_FILE)
     .union(IoringSqeFlags::CQE_SKIP_SUCCESS)
     .union(IoringSqeFlags::BUFFER_SELECT);
+
+const SUPPORTED_SEND_FLAGS: u32 = RecvFlags::WAITALL.bits() | SendFlags::NOSIGNAL.bits();
 
 const SUPPORTED_TIMEOUT: IoringTimeoutFlags =
     TIMEOUT_MULTISHOT.union(IoringTimeoutFlags::ETIME_SUCCESS);
@@ -538,6 +543,19 @@ enum Op {
         iovs: Vec<(UserPtr, u32)>,
         off: u64,
     },
+    /// Only `MSG_WAITALL` and `MSG_NOSIGNAL`, but a short send isn't retried.
+    /// Also accepts unix sockets (the kernel doesn't), since miri can't open
+    /// TCP ones.
+    SendZc {
+        fd: Resolved,
+        buf: UserPtr,
+        len: u32,
+    },
+    /// The notification of a zero-copy send, which can't be cancelled.
+    Notif {
+        buf: UserPtr,
+        len: u32,
+    },
 }
 
 /// The file a request works on. Direct descriptors are looked up when the
@@ -581,7 +599,9 @@ impl Op {
     fn issue(&self, state: &State) -> Result<(), Errno> {
         let (fd, read) = match self {
             Self::Read { fd, .. } | Self::Readv { fd, .. } => (fd, true),
-            Self::Write { fd, .. } | Self::Writev { fd, .. } => (fd, false),
+            Self::Write { fd, .. } | Self::Writev { fd, .. } | Self::SendZc { fd, .. } => {
+                (fd, false)
+            }
             _ => return Ok(()),
         };
 
@@ -624,6 +644,7 @@ impl Op {
             Self::Write { fd, off, .. } | Self::Writev { fd, off, .. } if *off == u64::MAX => {
                 Some((fd, epoll::EventFlags::OUT))
             }
+            Self::SendZc { fd, .. } => Some((fd, epoll::EventFlags::OUT)),
             _ => None,
         }
     }
@@ -1135,6 +1156,7 @@ impl Kernel {
             IoringOp::ReadMultishot,
             IoringOp::Readv,
             IoringOp::Writev,
+            IoringOp::SendZc,
         ];
         if !known.iter().any(|op| *op as u8 == opcode) {
             return self.post(state, user_data, -Errno::INVAL.raw_os_error(), false);
@@ -1347,6 +1369,33 @@ impl Kernel {
                     }))
                 }
 
+                IoringOp::SendZc => {
+                    // no destination address, usage reports or other flags
+                    let addr3 = sqe.addr3_or_cmd.addr3;
+                    let zc_flags = sqe.ioprio.ioprio;
+                    if op_flags & !SUPPORTED_SEND_FLAGS != 0
+                        || zc_flags & !IoringSendFlags::FIXED_BUF.bits() != 0
+                        || off != 0
+                        || file_index != 0
+                        || addr3.addr3 != 0
+                        || addr3.__pad2[0] != 0
+                    {
+                        return Err(Errno::INVAL);
+                    }
+                    // the result is never skipped, it tells whether to wait for the
+                    // notification
+                    if sqe.flags.contains(IoringSqeFlags::CQE_SKIP_SUCCESS) {
+                        return Err(Errno::INVAL);
+                    }
+                    let fd = state.resolve(sqe)?;
+                    let buf = if zc_flags & IoringSendFlags::FIXED_BUF.bits() != 0 {
+                        state.fixed_buffer(buf_index, addr, len)?
+                    } else {
+                        UserPtr(addr)
+                    };
+                    Ok(Some(Op::SendZc { fd, buf, len }))
+                }
+
                 IoringOp::ReadMultishot => {
                     if !sqe.flags.contains(IoringSqeFlags::BUFFER_SELECT) || !addr.is_null() {
                         return Err(Errno::INVAL);
@@ -1413,6 +1462,7 @@ impl Kernel {
             .requests
             .iter()
             .filter(|(_, req)| any || req.user_data == target)
+            .filter(|(_, req)| !matches!(req.op, Op::Notif { .. }))
             .map(|(id, _)| *id)
             .take(if all { usize::MAX } else { 1 })
             .collect::<Vec<_>>();
@@ -1460,11 +1510,33 @@ impl Kernel {
         }
 
         let req = state.requests.remove(&id).unwrap();
-        self.post(state, req.user_data, -Errno::CANCELED.raw_os_error(), false);
+        self.finish(
+            state,
+            req,
+            -Errno::CANCELED.raw_os_error(),
+            IoringCqeFlags::empty(),
+        );
         true
     }
 
     // ---- completion ------------------------------------------------------
+
+    /// Posts the result of a finished request. Like the kernel, a zero-copy send
+    /// that got past prep (even if it failed) posts it with `F_MORE`, and its
+    /// notification once the buffer was read a last time.
+    fn finish(&self, state: &mut State, req: Request, res: i32, flags: IoringCqeFlags) {
+        match req.op {
+            Op::SendZc { buf, len, .. } => {
+                let flags = flags | IoringCqeFlags::MORE;
+                self.post_flags(state, req.user_data, res, flags, false);
+                self.queue(state, req.user_data, false, Op::Notif { buf, len });
+            }
+            Op::Notif { .. } => {
+                self.post_flags(state, req.user_data, 0, IoringCqeFlags::NOTIF, false);
+            }
+            _ => self.post_flags(state, req.user_data, res, flags, req.skip_success),
+        }
+    }
 
     fn post(&self, state: &mut State, user_data: u64, res: i32, skip_success: bool) {
         self.post_flags(state, user_data, res, IoringCqeFlags::empty(), skip_success);
@@ -1643,7 +1715,12 @@ impl Kernel {
             && let Err(err) = req.op.issue(&state)
         {
             let req = state.requests.remove(&id).unwrap();
-            self.post(&mut state, req.user_data, -err.raw_os_error(), false);
+            self.finish(
+                &mut state,
+                req,
+                -err.raw_os_error(),
+                IoringCqeFlags::empty(),
+            );
             return state;
         }
 
@@ -1664,7 +1741,12 @@ impl Kernel {
             Ok(None) => {}
             Err(err) => {
                 let req = state.requests.remove(&id).unwrap();
-                self.post(&mut state, req.user_data, -err.raw_os_error(), false);
+                self.finish(
+                    &mut state,
+                    req,
+                    -err.raw_os_error(),
+                    IoringCqeFlags::empty(),
+                );
                 return state;
             }
         }
@@ -1754,7 +1836,7 @@ impl Kernel {
                 // the final CQE of a multishot one (EOF or an error) leaves it
                 let selected = selected.filter(|_| !op.is_multishot());
                 let flags = state.consume_buf(selected);
-                self.post_flags(&mut state, req.user_data, res, flags, req.skip_success);
+                self.finish(&mut state, req, res, flags);
             }
         }
         state
@@ -1927,6 +2009,19 @@ unsafe fn execute(op: &Op) -> Result<i32, Errno> {
             } else {
                 io::pwrite(fd, &bounce, off)?
             }
+        }
+
+        // miri has no send, and the flags make no difference to a write: SIGPIPE
+        // is ignored by the Rust runtime
+        Op::SendZc { ref fd, buf, len } => {
+            let fd = fd.as_fd()?;
+            io::write(fd, unsafe { user_slice(buf, len) }?)?
+        }
+
+        Op::Notif { buf, len } => {
+            let buf = unsafe { user_slice(buf, len) }?;
+            let _ = core::hint::black_box(buf.iter().fold(0u8, |acc, b| acc ^ b));
+            0
         }
     };
 

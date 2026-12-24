@@ -42,9 +42,14 @@ impl CompletionResult {
         self.res
     }
 
-    /// Returns true if the CQE is not the last one (for multishot ops).
+    /// Returns true if the CQE is not the last one.
     pub const fn has_more(&self) -> bool {
         self.flags.contains(IoringCqeFlags::MORE)
+    }
+
+    /// Returns true if the CQE is a notification.
+    pub const fn is_notif(&self) -> bool {
+        self.flags.contains(IoringCqeFlags::NOTIF)
     }
 
     /// Returns the buffer id associated with this completion.
@@ -89,15 +94,17 @@ impl Completions {
     /// Registers the single-shot op prepared in `sqe` and sets its `user_data`.
     /// Must be called after prep, so the key records the buffer group the SQE selects from.
     ///
-    /// # Safety
-    /// The SQE prepped in `sqe` must post a single CQE.
-    pub unsafe fn insert_single(&mut self, waker: Waker) -> Key {
+    /// It's for a single result, or a result followed by a notification, but it's safe
+    /// with any number of CQEs: a second result before the first is taken is handled
+    /// like a lost result.
+    pub fn insert_single(&mut self, waker: Waker) -> Key {
         self.insert(CompletionHandler::new_single(waker))
     }
 
     /// Registers the multi-shot op prepared in `sqe` and sets its `user_data`.
     /// Must be called after prep, so the key records the buffer group the SQE selects from.
-    /// Unlike [`Self::insert_single`], this is safe since it can handle any number of CQEs.
+    ///
+    /// Unlike [`Self::insert_single`], it keeps every result.
     pub fn insert_multi(&mut self, waker: Waker) -> Key {
         self.insert(CompletionHandler::new_multi(waker))
     }
@@ -159,6 +166,11 @@ impl Completions {
 /// The [`Self::Single`] uses a single [`Option`] to keep its result, while the
 /// [`Self::Multi`] has a queue of results to maintain a fifo order.
 ///
+/// A single-shot op may also post a notification after its result (zero-copy sends).
+/// If the result wasn't taken yet, the notification is merged into it, so it reads as
+/// final. Otherwise the result was taken with `F_MORE`, and the handler moves to
+/// [`Self::Cancelled`] until the notification arrives.
+///
 /// `(Single | Multi)` -> `[Cancelled]` -> `Finished`
 ///
 /// Once an entry reaches the [`Self::Finished`] state, it is cleaned up by the slab.
@@ -196,7 +208,16 @@ impl CompletionHandler {
     fn try_notify(&mut self, result: CompletionResult) -> bool {
         match self {
             Self::Single { waker, slot } => {
-                debug_assert!(!result.has_more());
+                if let Some(first) = slot {
+                    if result.is_notif() {
+                        first.flags = result.flags;
+                        return true;
+                    } else {
+                        debug_assert!(false, "Single-shot op posted a second result");
+                        return false;
+                    }
+                }
+
                 waker.wake_by_ref();
                 *slot = Some(result);
                 true
@@ -226,17 +247,22 @@ impl CompletionHandler {
         F: FnMut(CompletionResult),
     {
         match self {
-            Self::Single { slot, .. } => {
-                if let Some(result) = slot {
-                    unread(*result);
-                    handle.drop_raw();
-                    *self = Self::Finished;
+            Self::Single { slot, .. } => match slot.take() {
+                Some(result) => {
+                    unread(result);
+                    if result.has_more() {
+                        *self = Self::Cancelled { handle };
+                    } else {
+                        handle.drop_raw();
+                        *self = Self::Finished;
+                    }
                     false
-                } else {
+                }
+                None => {
                     *self = Self::Cancelled { handle };
                     true
                 }
-            }
+            },
             Self::Multi { queue, .. } => {
                 let mut done = false;
 
@@ -261,20 +287,17 @@ impl CompletionHandler {
     /// Pop the next result from the handler.
     /// If it is the last one, also moves the handler to the finished state.
     fn take_result(&mut self) -> Option<CompletionResult> {
-        match self {
-            Self::Single { slot, .. } => slot.and_then(|result| {
-                *self = Self::Finished;
-                Some(result)
-            }),
-            Self::Multi { queue, .. } => {
-                let res = queue.pop();
-                if res.is_some_and(|res| !res.has_more()) {
-                    *self = Self::Finished;
-                }
-                res
-            }
+        let res = match self {
+            Self::Single { slot, .. } => slot.take(),
+            Self::Multi { queue, .. } => queue.pop(),
             _ => unreachable!("Cannot get result from this state"),
+        };
+
+        if res.is_some_and(|res| !res.has_more()) {
+            *self = Self::Finished;
         }
+
+        res
     }
 
     /// Update the waker of an active handler.

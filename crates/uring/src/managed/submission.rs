@@ -67,6 +67,7 @@ impl Scratch {
 /// - Memory the kernel accesses while the op runs (usually buffers) must be owned by the op
 ///   and stay valid until its final CQE is posted. If the op is cancelled, [`Self::cancel`]
 ///   must move it into the returned [`Cancellation`], which is kept until that CQE arrives.
+///   The same handle keeps it after a result with more to come (see [`SingleOp`]).
 ///   This includes the buffer group an op selects from: it must hold a [`SelectPool`]
 ///   handle for it and move that into the [`Cancellation`].
 ///
@@ -160,14 +161,26 @@ pub unsafe trait AnyRing: Op {}
 /// These should not be run manually, but instead wrapped in a [`Submission`] and driven
 /// through the [`Future`] trait.
 ///
-/// # Safety
+/// Some ops (zero-copy sends) post their result first, with `F_MORE`, and later a
+/// notification once the kernel is done with their memory. Such a result goes to
+/// [`Self::result_more`] instead, and the op is then turned into its [`Cancellation`]
+/// (see [`Op::cancel`]), which the ring keeps until the notification arrives.
 ///
-/// The SQE prepped by the [`Op`] implementation must post exactly one CQE. The op, and
-/// the memory it owns, is dropped once that CQE is consumed by [`Self::result`], so any
-/// later completion would let the kernel access freed memory.
-pub unsafe trait SingleOp<U: UringProxy>: Op {
+/// This trait is safe, since a CQE without `F_MORE` is always the last one, and the op
+/// memory is otherwise kept by [`Op::cancel`]'s handle. It should still only be
+/// implemented for ops that post a single result, or overriding [`Self::result_more`],
+/// a result followed by a single notification. Others may leak resources or panic.
+pub trait SingleOp<U: UringProxy>: Op {
     type Output;
     fn result(self, cqe: CompletionResult, ring: &U) -> Self::Output;
+
+    /// Handle a result with `F_MORE`, after which the op is kept as its [`Cancellation`]
+    /// until the notification.
+    ///
+    /// The default panics, for ops that never post `F_MORE`.
+    fn result_more(&mut self, _cqe: CompletionResult) -> Self::Output {
+        unreachable!("Single-shot op posted a result with more to come")
+    }
 }
 
 /// An op that may complete with multiple results.
@@ -201,6 +214,10 @@ fn submit_multi<U: UringProxy, O: MultiOp<U>>(uring: &U, op: &mut O, waker: Wake
 
 fn cancel<U: UringProxy>(uring: &U, key: &Key, handle: Cancellation, entry: bool) {
     uring.with(|uring| uring.cancel(key, handle, entry))
+}
+
+fn linger<U: UringProxy>(uring: &U, key: &Key, handle: Cancellation) {
+    cancel(uring, key, handle, false);
 }
 
 fn update<U: UringProxy>(uring: &U, key: &Key, waker: &Waker) {
@@ -298,6 +315,16 @@ impl<O: Op, U: UringProxy> Submission<O, U> {
     unsafe fn drop_op(&mut self) {
         unsafe { ManuallyDrop::drop(&mut self.op) }
     }
+
+    /// # Panics
+    /// When the `state` is not `Submitted`.
+    fn take_key(&mut self) -> Key {
+        let replaced = mem::replace(&mut self.state, SubmissionState::Completed);
+        if let SubmissionState::Submitted(key) = replaced {
+            return key;
+        }
+        unreachable!()
+    }
 }
 
 /// For an `O: SingleOp` implement [`Future`] to drive it.
@@ -315,11 +342,25 @@ impl<O: SingleOp<U>, U: UringProxy> Future for Submission<O, U> {
 
             SubmissionState::Submitted(ref key) => {
                 if let Some(result) = result(&this.uring, key) {
-                    this.state = SubmissionState::Completed;
-                    // SAFETY: we got the completion of the op so there are no more
-                    // references to it in the kernel, and the state is Completed
+                    // before taking the op, so if it panics, dropping the submission
+                    // cancels the op, which keeps what the kernel may still access
+                    let more = result.has_more().then(|| this.op.result_more(result));
+                    let key = this.take_key();
+
+                    // SAFETY: the state is Completed. Either we got the final CQE, so the
+                    // kernel is done with the op, or the op is turned into its cancellation,
+                    // which keeps what the kernel may still access until the notification
                     let op = unsafe { this.take_op() };
-                    return Poll::Ready(op.result(result, &this.uring));
+
+                    let out = match more {
+                        Some(out) => {
+                            linger(&this.uring, &key, op.cancel().0);
+                            out
+                        }
+                        None => op.result(result, &this.uring),
+                    };
+
+                    return Poll::Ready(out);
                 }
 
                 // the future may have moved to another task since the last poll
