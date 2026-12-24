@@ -1,8 +1,23 @@
-use core::ptr;
+use core::{mem::ManuallyDrop, ptr};
 
 use std::{ffi::CString, rc::Rc};
 
 use crate::utils::{Handle, HandleDrop};
+
+/// A value that can be stored in a [`Cancellation`] as a pointer and a `usize`,
+/// without allocating.
+///
+/// # Safety
+/// The parts returned by [`Self::into_raw`] must keep everything the value owned
+/// alive, and dropping the value [`Self::from_raw`] rebuilds from them must release
+/// it. Fields not moved out of `this` by [`Self::into_raw`] are leaked.
+pub unsafe trait Reconstruct: Sized {
+    fn into_raw(this: ManuallyDrop<Self>) -> (*mut (), usize);
+
+    /// # Safety
+    /// `ptr` and `metadata` must come from [`Self::into_raw`], and be used only once.
+    unsafe fn from_raw(ptr: *mut (), metadata: usize) -> Self;
+}
 
 /// Type-erased handle for drop.
 ///
@@ -48,6 +63,17 @@ impl Cancellation {
 
     pub fn boxed<T>(value: T) -> Self {
         Box::new(value).into()
+    }
+
+    /// Turn `value` into a cancellation token which rebuilds and drops it.
+    pub fn from_reconstruct<T: Reconstruct>(value: T) -> Self {
+        let (ptr, metadata) = T::into_raw(ManuallyDrop::new(value));
+        Self {
+            ptr,
+            metadata,
+            // SAFETY: the parts come from `into_raw`, and the handle is dropped once
+            drop: Some(|ptr, metadata| unsafe { drop(T::from_raw(ptr, metadata)) }),
+        }
     }
 
     /// Turn a raw `Box<T>` into a cancellation token.

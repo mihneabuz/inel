@@ -5,6 +5,7 @@ use core::{
     task::{Context, Poll},
 };
 use std::{
+    mem::ManuallyDrop,
     num::NonZeroU16,
     ops::{Deref, DerefMut},
     ptr::NonNull,
@@ -16,7 +17,10 @@ use rustix::{io::Errno, io_uring::iovec};
 
 use crate::{
     managed::{
-        UringProxy, cancellation::Cancellation, completion::CompletionResult, id::UringId,
+        UringProxy,
+        cancellation::{Cancellation, Reconstruct},
+        completion::CompletionResult,
+        id::UringId,
         uring::DeadList,
     },
     sys::{IoBufRing, IoUring},
@@ -204,6 +208,10 @@ impl SelectBuf {
     pub const fn as_ptr(&self) -> *const u8 {
         self.ptr.as_ptr()
     }
+
+    pub(crate) fn into_cancel(self) -> Cancellation {
+        Cancellation::from_reconstruct(self)
+    }
 }
 
 impl Deref for SelectBuf {
@@ -219,6 +227,27 @@ impl Deref for SelectBuf {
 impl Drop for SelectBuf {
     fn drop(&mut self) {
         self.handle.recycle(self.bid);
+    }
+}
+
+/// Keeps the group handle, so the buffer's memory and ring, and recycles the buffer
+/// when the rebuilt value is dropped.
+unsafe impl Reconstruct for SelectBuf {
+    fn into_raw(this: ManuallyDrop<Self>) -> (*mut (), usize) {
+        // SAFETY: the handle is moved out only once, and `this` is never dropped
+        let handle = unsafe { ptr::read(&this.handle) };
+        (handle.into_raw().cast_mut().cast(), this.bid as usize)
+    }
+
+    unsafe fn from_raw(ptr: *mut (), metadata: usize) -> Self {
+        // only rebuilt to be dropped, which just recycles `bid` into the group
+        Self {
+            // SAFETY: the pointer comes from `Handle::into_raw` in `into_raw`
+            handle: unsafe { Handle::from_raw(ptr.cast()) },
+            ptr: NonNull::dangling(),
+            len: 0,
+            bid: metadata as u16,
+        }
     }
 }
 
@@ -577,6 +606,33 @@ impl FixedBuf {
 
     pub(crate) const fn slot(&self) -> u16 {
         self.slot
+    }
+
+    pub(crate) fn into_cancel(self) -> Cancellation {
+        Cancellation::from_reconstruct(self)
+    }
+}
+
+/// Keeps the block, so the buffer's memory and slot, and gives the buffer back to
+/// the pool when the rebuilt value is dropped.
+unsafe impl Reconstruct for FixedBuf {
+    fn into_raw(this: ManuallyDrop<Self>) -> (*mut (), usize) {
+        // SAFETY: the block is moved out only once, and `this` is never dropped
+        let block = unsafe { ptr::read(&this.block) };
+        (Rc::into_raw(block).cast_mut().cast(), this.bid as usize)
+    }
+
+    unsafe fn from_raw(ptr: *mut (), metadata: usize) -> Self {
+        // only rebuilt to be dropped, which just releases `bid` to the block
+        Self {
+            // SAFETY: the pointer comes from `Rc::into_raw` in `into_raw`
+            block: unsafe { Rc::from_raw(ptr.cast()) },
+            ptr: NonNull::dangling(),
+            len: 0,
+            cap: 0,
+            bid: metadata as u16,
+            slot: 0,
+        }
     }
 }
 

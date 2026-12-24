@@ -425,7 +425,7 @@ impl DerefMut for Accumulating {
 
 impl RawBufSelf for FixedBuf {
     fn cancel(self) -> Cancellation {
-        Cancellation::boxed(self)
+        self.into_cancel()
     }
 }
 
@@ -460,7 +460,7 @@ unsafe impl IoBufMut for FixedBuf {
 /// for another read while a write still sends it.
 impl RawBufSelf for SelectBuf {
     fn cancel(self) -> Cancellation {
-        Cancellation::boxed(self)
+        self.into_cancel()
     }
 }
 

@@ -1,7 +1,8 @@
-use std::{ffi::CString, rc::Rc};
+use core::{mem::ManuallyDrop, ptr};
+use std::{cell::Cell, ffi::CString, rc::Rc};
 
 use crate::managed::{
-    cancellation::Cancellation,
+    cancellation::{Cancellation, Reconstruct},
     tests::{DropFlag, dropped, flag},
 };
 
@@ -160,4 +161,49 @@ fn from_option_rc() {
 
     let c: Cancellation = Option::<Rc<DropFlag>>::None.into();
     c.drop_raw();
+}
+
+/// Records the metadata it was dropped with.
+struct Recorded {
+    seen: Rc<Cell<usize>>,
+    metadata: usize,
+}
+
+impl Drop for Recorded {
+    fn drop(&mut self) {
+        self.seen.set(self.metadata);
+    }
+}
+
+unsafe impl Reconstruct for Recorded {
+    fn into_raw(this: ManuallyDrop<Self>) -> (*mut (), usize) {
+        // SAFETY: moved out only once, and `this` is never dropped
+        let seen = unsafe { ptr::read(&this.seen) };
+        (Rc::into_raw(seen).cast_mut().cast(), this.metadata)
+    }
+
+    unsafe fn from_raw(ptr: *mut (), metadata: usize) -> Self {
+        Self {
+            // SAFETY: comes from `Rc::into_raw` in `into_raw`
+            seen: unsafe { Rc::from_raw(ptr.cast()) },
+            metadata,
+        }
+    }
+}
+
+#[test]
+fn from_reconstruct() {
+    let seen = Rc::new(Cell::new(0));
+    let value = Recorded {
+        seen: seen.clone(),
+        metadata: 7,
+    };
+    let c = Cancellation::from_reconstruct(value);
+    // not dropped, but still holding its `Rc`
+    assert_eq!(seen.get(), 0);
+    assert_eq!(Rc::strong_count(&seen), 2);
+
+    c.drop_raw();
+    assert_eq!(seen.get(), 7);
+    assert_eq!(Rc::strong_count(&seen), 1);
 }
