@@ -11,12 +11,12 @@ use crate::utils::{Handle, HandleDrop};
 /// The parts returned by [`Self::into_raw`] must keep everything the value owned
 /// alive, and dropping the value [`Self::from_raw`] rebuilds from them must release
 /// it. Fields not moved out of `this` by [`Self::into_raw`] are leaked.
-pub unsafe trait Reconstruct: Sized {
+pub unsafe trait RawCancel: Sized {
     fn into_raw(this: ManuallyDrop<Self>) -> (*mut (), usize);
 
     /// # Safety
     /// `ptr` and `metadata` must come from [`Self::into_raw`], and be used only once.
-    unsafe fn from_raw(ptr: *mut (), metadata: usize) -> Self;
+    unsafe fn drop_raw(ptr: *mut (), metadata: usize);
 }
 
 /// Type-erased handle for drop.
@@ -66,13 +66,13 @@ impl Cancellation {
     }
 
     /// Turn `value` into a cancellation token which rebuilds and drops it.
-    pub fn from_reconstruct<T: Reconstruct>(value: T) -> Self {
+    pub fn from_raw_cancel<T: RawCancel>(value: T) -> Self {
         let (ptr, metadata) = T::into_raw(ManuallyDrop::new(value));
         Self {
             ptr,
             metadata,
             // SAFETY: the parts come from `into_raw`, and the handle is dropped once
-            drop: Some(|ptr, metadata| unsafe { drop(T::from_raw(ptr, metadata)) }),
+            drop: Some(|ptr, metadata| unsafe { T::drop_raw(ptr, metadata) }),
         }
     }
 

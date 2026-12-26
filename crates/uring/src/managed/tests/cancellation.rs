@@ -2,7 +2,7 @@ use core::{mem::ManuallyDrop, ptr};
 use std::{cell::Cell, ffi::CString, rc::Rc};
 
 use crate::managed::{
-    cancellation::{Cancellation, Reconstruct},
+    cancellation::{Cancellation, RawCancel},
     tests::{DropFlag, dropped, flag},
 };
 
@@ -175,30 +175,30 @@ impl Drop for Recorded {
     }
 }
 
-unsafe impl Reconstruct for Recorded {
+unsafe impl RawCancel for Recorded {
     fn into_raw(this: ManuallyDrop<Self>) -> (*mut (), usize) {
         // SAFETY: moved out only once, and `this` is never dropped
         let seen = unsafe { ptr::read(&this.seen) };
         (Rc::into_raw(seen).cast_mut().cast(), this.metadata)
     }
 
-    unsafe fn from_raw(ptr: *mut (), metadata: usize) -> Self {
-        Self {
+    unsafe fn drop_raw(ptr: *mut (), metadata: usize) {
+        drop(Self {
             // SAFETY: comes from `Rc::into_raw` in `into_raw`
             seen: unsafe { Rc::from_raw(ptr.cast()) },
             metadata,
-        }
+        });
     }
 }
 
 #[test]
-fn from_reconstruct() {
+fn from_raw_cancel() {
     let seen = Rc::new(Cell::new(0));
     let value = Recorded {
         seen: seen.clone(),
         metadata: 7,
     };
-    let c = Cancellation::from_reconstruct(value);
+    let c = Cancellation::from_raw_cancel(value);
     // not dropped, but still holding its `Rc`
     assert_eq!(seen.get(), 0);
     assert_eq!(Rc::strong_count(&seen), 2);

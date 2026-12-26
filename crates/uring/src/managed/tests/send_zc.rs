@@ -10,7 +10,7 @@ use rustix::{
 
 use crate::managed::{
     Op,
-    group::FixedPool,
+    group::GroupPool,
     ops::SendZc,
     tests::{TestRing, TestWaker, block_on},
 };
@@ -50,7 +50,7 @@ fn read_exact(rx: impl AsFd, len: usize) -> Vec<u8> {
 fn sends_and_releases_after_notif() {
     let ring = TestRing::with_fixed_buffers(1);
     let (rx, tx) = socket_pair();
-    let pool = FixedPool::new(1, 64, &ring).unwrap();
+    let pool = GroupPool::new_fixed(1, 64, &ring).unwrap();
 
     let mut buf = pool.try_take().unwrap();
     buf.extend_from_slice(b"hello");
@@ -67,7 +67,7 @@ fn sends_and_releases_after_notif() {
 fn reuses_buffer_after_notif() {
     let ring = TestRing::with_fixed_buffers(1);
     let (rx, tx) = socket_pair();
-    let pool = FixedPool::new(1, 64, &ring).unwrap();
+    let pool = GroupPool::new_fixed(1, 64, &ring).unwrap();
 
     for i in 0..3 {
         // waits for the notification of the previous send
@@ -85,7 +85,7 @@ fn reuses_buffer_after_notif() {
 fn error_releases_buffer() {
     let ring = TestRing::with_fixed_buffers(1);
     let (rx, _tx) = pipe::pipe().unwrap();
-    let pool = FixedPool::new(1, 64, &ring).unwrap();
+    let pool = GroupPool::new_fixed(1, 64, &ring).unwrap();
 
     let mut buf = pool.try_take().unwrap();
     buf.extend_from_slice(b"hello");
@@ -101,7 +101,7 @@ fn error_releases_buffer() {
 fn dropped_releases_after_completion() {
     let ring = TestRing::with_fixed_buffers(1);
     let (_rx, tx) = socket_pair();
-    let pool = FixedPool::new(1, 64, &ring).unwrap();
+    let pool = GroupPool::new_fixed(1, 64, &ring).unwrap();
 
     let mut buf = pool.try_take().unwrap();
     buf.extend_from_slice(b"hello");

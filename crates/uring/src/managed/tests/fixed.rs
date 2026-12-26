@@ -15,20 +15,24 @@ use rustix::{
 use crate::managed::{
     Op, Uring,
     buffer::IoBufExt,
-    group::{FixedBuf, FixedPool, TakeFixedBuf},
-    ops::{Read, ReadFixed, Write, WriteFixed},
-    tests::{TestRing, TestWaker, block_on},
+    group::{Fixed, FixedBuf, GroupBuf, GroupPool, SelectBuf, SelectPool, TakeGroupBuf},
+    ops::{Read, ReadFixed, ReadSelect, Write, WriteFixed},
+    tests::{TestRing, TestWaker, block_on, run_own},
 };
 
 #[test]
 fn lease_is_small() {
-    assert_eq!(size_of::<FixedBuf>(), 32);
+    assert_eq!(size_of::<GroupBuf>(), 32);
+    assert_eq!(size_of::<GroupBuf<Fixed>>(), 32);
+    assert_eq!(size_of::<SelectBuf>(), 24);
+    assert_eq!(size_of::<SelectBuf<Fixed>>(), 24);
+    assert_eq!(size_of::<SelectPool<Fixed>>(), 8);
 }
 
 #[test]
 fn no_table_by_default() {
     let ring = TestRing::new();
-    assert_eq!(FixedPool::new(1, 16, &ring).err(), Some(Errno::NXIO));
+    assert_eq!(GroupPool::new_fixed(1, 16, &ring).err(), Some(Errno::NXIO));
 }
 
 #[test]
@@ -45,43 +49,46 @@ fn table_too_large() {
 #[test]
 fn fills_every_slot() {
     let ring = TestRing::with_fixed_buffers(2);
-    let a = FixedPool::new(1, 16, &ring).unwrap();
-    let b = FixedPool::new(1, 16, &ring).unwrap();
+    let a = GroupPool::new_fixed(1, 16, &ring).unwrap();
+    let b = GroupPool::new_fixed(1, 16, &ring).unwrap();
 
     let (a, b) = (a.try_take().unwrap(), b.try_take().unwrap());
-    assert_ne!(a.slot(), b.slot());
-    assert!(a.slot() < 2 && b.slot() < 2);
+    assert_ne!(a.fixed_slot(), b.fixed_slot());
+    assert!(a.fixed_slot() < 2 && b.fixed_slot() < 2);
 
-    assert_eq!(FixedPool::new(1, 16, &ring).err(), Some(Errno::NXIO));
+    assert_eq!(GroupPool::new_fixed(1, 16, &ring).err(), Some(Errno::NXIO));
 }
 
 #[test]
 fn bad_layout_takes_no_slot() {
     let ring = TestRing::with_fixed_buffers(1);
     for align in [64, 3] {
-        let pool = FixedPool::with_align_in(1, 100, align, &ring, Global);
+        let pool = GroupPool::with_align_fixed_in(1, 100, align, &ring, Global);
         assert_eq!(pool.err(), Some(Errno::INVAL));
     }
     // above the kernel's 1 GiB, rejected before allocating
-    assert_eq!(FixedPool::new(2, 1 << 30, &ring).err(), Some(Errno::INVAL));
+    assert_eq!(
+        GroupPool::new_fixed(2, 1 << 30, &ring).err(),
+        Some(Errno::INVAL)
+    );
 
     // the only slot is still free
-    assert!(FixedPool::new(1, 16, &ring).is_ok());
+    assert!(GroupPool::new_fixed(1, 16, &ring).is_ok());
 }
 
 #[test]
 fn slot_is_kept_until_last_buffer_drops() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::new(1, 16, &ring).unwrap();
+    let pool = GroupPool::new_fixed(1, 16, &ring).unwrap();
     let buf = pool.try_take().unwrap();
 
     // the buffer still holds the block, and so the slot
     drop(pool);
-    assert_eq!(FixedPool::new(1, 16, &ring).err(), Some(Errno::NXIO));
+    assert_eq!(GroupPool::new_fixed(1, 16, &ring).err(), Some(Errno::NXIO));
 
     drop(buf);
-    let pool = FixedPool::new(1, 16, &ring).unwrap();
-    assert_eq!(pool.try_take().unwrap().slot(), 0);
+    let pool = GroupPool::new_fixed(1, 16, &ring).unwrap();
+    assert_eq!(pool.try_take().unwrap().fixed_slot(), 0);
 }
 
 #[test]
@@ -100,7 +107,8 @@ fn single_buffer() {
 #[test]
 fn buffers_are_aligned_and_distinct() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::with_align_in(2, page_size() as u32, page_size(), &ring, Global).unwrap();
+    let pool =
+        GroupPool::with_align_fixed_in(2, page_size() as u32, page_size(), &ring, Global).unwrap();
     let a = pool.try_take().unwrap();
     let b = pool.try_take().unwrap();
 
@@ -110,13 +118,13 @@ fn buffers_are_aligned_and_distinct() {
     assert_eq!(a.capacity(), page_size());
 
     // the whole block is one slot
-    assert_eq!(a.slot(), b.slot());
+    assert_eq!(a.fixed_slot(), b.fixed_slot());
 }
 
 #[test]
 fn empty_until_returned() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::new(2, 16, &ring).unwrap();
+    let pool = GroupPool::new_fixed(2, 16, &ring).unwrap();
     let a = pool.try_take().unwrap();
     let _b = pool.try_take().unwrap();
     assert!(pool.try_take().is_none());
@@ -156,7 +164,7 @@ fn extend_past_capacity_panics() {
 #[test]
 fn write_then_read() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::new(2, 16, &ring).unwrap();
+    let pool = GroupPool::new_fixed(2, 16, &ring).unwrap();
     let (rx, tx) = pipe::pipe().unwrap();
 
     let mut out = pool.try_take().unwrap();
@@ -187,7 +195,7 @@ fn read_replaces_contents() {
 #[test]
 fn cancelled_read_returns_buffer_after_final_cqe() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::new(1, 16, &ring).unwrap();
+    let pool = GroupPool::new_fixed(1, 16, &ring).unwrap();
     let (rx, _tx) = pipe::pipe().unwrap();
 
     let mut fut = Box::pin(Read::new(&rx, pool.try_take().unwrap()).run_on(ring.clone()));
@@ -209,7 +217,7 @@ fn cancelled_read_returns_buffer_after_final_cqe() {
 #[test]
 fn pool_dropped_while_read_in_flight() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::new(1, 16, &ring).unwrap();
+    let pool = GroupPool::new_fixed(1, 16, &ring).unwrap();
     let (rx, _tx) = pipe::pipe().unwrap();
 
     let mut fut = Box::pin(Read::new(&rx, pool.try_take().unwrap()).run_on(ring.clone()));
@@ -220,15 +228,15 @@ fn pool_dropped_while_read_in_flight() {
 
     // the cancellation keeps the memory and the slot alive until the read is
     // done
-    assert_eq!(FixedPool::new(1, 16, &ring).err(), Some(Errno::NXIO));
+    assert_eq!(GroupPool::new_fixed(1, 16, &ring).err(), Some(Errno::NXIO));
     ring.drain();
-    assert!(FixedPool::new(1, 16, &ring).is_ok());
+    assert!(GroupPool::new_fixed(1, 16, &ring).is_ok());
 }
 
 #[test]
 fn fixed_write_then_read() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::new(2, 16, &ring).unwrap();
+    let pool = GroupPool::new_fixed(2, 16, &ring).unwrap();
     let (rx, tx) = pipe::pipe().unwrap();
 
     // the second buffer starts in the middle of the slot
@@ -282,7 +290,7 @@ fn fixed_read_into_view() {
 #[test]
 fn cancelled_fixed_read_returns_buffer_after_final_cqe() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::new(1, 16, &ring).unwrap();
+    let pool = GroupPool::new_fixed(1, 16, &ring).unwrap();
     let (rx, _tx) = pipe::pipe().unwrap();
 
     let buf = pool.try_take().unwrap();
@@ -297,29 +305,29 @@ fn cancelled_fixed_read_returns_buffer_after_final_cqe() {
     drop(pool);
 
     // the cancellation holds the buffer, so also the block and its slot
-    assert_eq!(FixedPool::new(1, 16, &ring).err(), Some(Errno::NXIO));
+    assert_eq!(GroupPool::new_fixed(1, 16, &ring).err(), Some(Errno::NXIO));
     ring.drain();
-    assert!(FixedPool::new(1, 16, &ring).is_ok());
+    assert!(GroupPool::new_fixed(1, 16, &ring).is_ok());
 }
 
 #[test]
 fn ring_drop_with_live_pool() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::new(1, 16, &ring).unwrap();
+    let pool = GroupPool::new_fixed(1, 16, &ring).unwrap();
     let buf = pool.try_take().unwrap();
     drop(ring);
     drop(pool);
     drop(buf);
 }
 
-fn poll_take(fut: &mut TakeFixedBuf, tw: &Arc<TestWaker>) -> Poll<FixedBuf> {
+fn poll_take(fut: &mut TakeGroupBuf<Fixed>, tw: &Arc<TestWaker>) -> Poll<GroupBuf<Fixed>> {
     Pin::new(fut).poll(&mut Context::from_waker(&tw.waker()))
 }
 
 #[test]
 fn take_is_ready_with_free_buffers() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::new(2, 16, &ring).unwrap();
+    let pool = GroupPool::new_fixed(2, 16, &ring).unwrap();
     let tw = TestWaker::new();
 
     let a = poll_take(&mut pool.take(), &tw);
@@ -331,7 +339,7 @@ fn take_is_ready_with_free_buffers() {
 #[test]
 fn take_waits_until_returned() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::new(1, 16, &ring).unwrap();
+    let pool = GroupPool::new_fixed(1, 16, &ring).unwrap();
     let held = pool.try_take().unwrap();
     let ptr = held.as_ptr();
 
@@ -353,7 +361,7 @@ fn take_waits_until_returned() {
 #[test]
 fn take_serves_waiters_in_order() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::new(1, 16, &ring).unwrap();
+    let pool = GroupPool::new_fixed(1, 16, &ring).unwrap();
     let held = pool.try_take().unwrap();
 
     let (tw1, tw2) = (TestWaker::new(), TestWaker::new());
@@ -377,7 +385,7 @@ fn take_serves_waiters_in_order() {
 #[test]
 fn handed_buffer_skips_try_take() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::new(1, 16, &ring).unwrap();
+    let pool = GroupPool::new_fixed(1, 16, &ring).unwrap();
     let held = pool.try_take().unwrap();
 
     let tw = TestWaker::new();
@@ -393,7 +401,7 @@ fn handed_buffer_skips_try_take() {
 #[test]
 fn dropped_waiter_leaves_the_queue() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::new(1, 16, &ring).unwrap();
+    let pool = GroupPool::new_fixed(1, 16, &ring).unwrap();
     let held = pool.try_take().unwrap();
 
     let (tw1, tw2) = (TestWaker::new(), TestWaker::new());
@@ -410,7 +418,7 @@ fn dropped_waiter_leaves_the_queue() {
 #[test]
 fn dropped_notified_waiter_passes_the_buffer_on() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::new(1, 16, &ring).unwrap();
+    let pool = GroupPool::new_fixed(1, 16, &ring).unwrap();
     let held = pool.try_take().unwrap();
 
     let (tw1, tw2) = (TestWaker::new(), TestWaker::new());
@@ -429,7 +437,7 @@ fn dropped_notified_waiter_passes_the_buffer_on() {
 #[test]
 fn dropped_notified_waiter_frees_the_buffer() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::new(1, 16, &ring).unwrap();
+    let pool = GroupPool::new_fixed(1, 16, &ring).unwrap();
     let held = pool.try_take().unwrap();
 
     let tw = TestWaker::new();
@@ -444,7 +452,7 @@ fn dropped_notified_waiter_frees_the_buffer() {
 #[test]
 fn take_outlives_the_pool() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::new(1, 16, &ring).unwrap();
+    let pool = GroupPool::new_fixed(1, 16, &ring).unwrap();
     let held = pool.try_take().unwrap();
 
     let tw = TestWaker::new();
@@ -459,7 +467,7 @@ fn take_outlives_the_pool() {
 #[test]
 fn take_waits_for_cancelled_read() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = FixedPool::new(1, 16, &ring).unwrap();
+    let pool = GroupPool::new_fixed(1, 16, &ring).unwrap();
     let (rx, _tx) = pipe::pipe().unwrap();
 
     let mut fut = Box::pin(Read::new(&rx, pool.try_take().unwrap()).run_on(ring.clone()));
@@ -478,4 +486,98 @@ fn take_waits_for_cancelled_read() {
     ring.drain();
     assert!(tw.was_woken());
     assert!(poll_take(&mut take, &tw).is_ready());
+}
+
+#[test]
+fn unfixed_pool_needs_no_ring() {
+    let ring = TestRing::new();
+    let pool = GroupPool::new(2, 16).unwrap();
+    let (rx, tx) = pipe::pipe().unwrap();
+
+    let mut buf = pool.try_take().unwrap();
+    buf.extend_from_slice(b"hello");
+    let (buf, res) = block_on(&ring, pin!(Write::new(&tx, buf).run_on(ring.clone())));
+    assert_eq!(res, Ok(5));
+    drop(buf);
+
+    let buf = pool.try_take().unwrap();
+    let (buf, res) = block_on(&ring, pin!(Read::new(&rx, buf).run_on(ring.clone())));
+    assert_eq!(res, Ok(5));
+    assert_eq!(&*buf, b"hello");
+}
+
+#[test]
+fn pool_needs_room_for_the_free_list() {
+    let ring = TestRing::with_fixed_buffers(1);
+    assert_eq!(GroupPool::new(2, 1).err(), Some(Errno::INVAL));
+    assert_eq!(GroupPool::new(2, 3).err(), Some(Errno::INVAL));
+    assert_eq!(
+        GroupPool::with_align_in(2, 4, 1, Global).err(),
+        Some(Errno::INVAL)
+    );
+    assert_eq!(FixedBuf::new(3, &ring).err(), Some(Errno::INVAL));
+
+    // rejected before registering, so the only slot is still free
+    assert_eq!(
+        GroupPool::with_align_fixed_in(2, 4, 1, &ring, Global).err(),
+        Some(Errno::INVAL)
+    );
+    assert!(FixedBuf::new(2, &ring).is_ok());
+}
+
+#[test]
+fn fixed_select_pool_takes_a_slot() {
+    let ring = TestRing::with_fixed_buffers(1);
+    assert_eq!(
+        SelectPool::new_fixed(2, 1 << 30, &ring).err(),
+        Some(Errno::INVAL)
+    );
+
+    let pool = SelectPool::new_fixed(2, 16, &ring).unwrap();
+    assert_eq!(GroupPool::new_fixed(1, 16, &ring).err(), Some(Errno::NXIO));
+    assert_eq!(SelectPool::new_fixed(1, 16, &ring).err(), Some(Errno::NXIO));
+
+    // freed with the group, once the last handle is gone
+    drop(pool);
+    assert!(SelectPool::new_fixed(1, 16, &ring).is_ok());
+}
+
+#[test]
+fn select_then_write_fixed() {
+    let ring = TestRing::with_fixed_buffers(1);
+    let pool = SelectPool::new_fixed(2, 16, &ring).unwrap();
+    let (rx, tx) = pipe::pipe().unwrap();
+    let (out_rx, out_tx) = pipe::pipe().unwrap();
+    io::write(&tx, b"hello").unwrap();
+
+    let buf = block_on(&ring, pin!(run_own(ReadSelect::new(&rx, &pool), &ring))).unwrap();
+    assert_eq!(&*buf, b"hello");
+
+    let fut = WriteFixed::new(&out_tx, buf.view(1..)).run_on(ring.clone());
+    let (buf, res) = block_on(&ring, pin!(fut));
+    assert_eq!(res, Ok(4));
+    drop(buf);
+
+    let mut out = [0u8; 4];
+    io::read(&out_rx, &mut out).unwrap();
+    assert_eq!(&out, b"ello");
+}
+
+#[test]
+#[cfg(debug_assertions)]
+fn fixed_buf_on_another_ring_panics() {
+    use super::poll_panics;
+    use crate::managed::UringProxy;
+
+    let ring = TestRing::with_fixed_buffers(1);
+    let other = TestRing::with_fixed_buffers(1);
+    let (_rx, tx) = pipe::pipe().unwrap();
+
+    let mut buf = FixedBuf::new(16, &ring).unwrap();
+    buf.extend_from_slice(b"hello");
+    {
+        let fut = pin!(WriteFixed::new(&tx, buf).run_on(other.clone()));
+        assert!(poll_panics(fut));
+    }
+    assert!(other.is_done());
 }

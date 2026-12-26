@@ -12,7 +12,7 @@ use crate::{
         UringProxy,
         cancellation::Cancellation,
         completion::{CompletionResult, Completions, parse_cqe},
-        group::{BufManager, FixedPool, SelectPool},
+        group::{BufManager, Fixed, GroupPool, SelectPool},
         id::UringId,
         key::{Hints, Key},
         submission::{MultiOp, Op, Scratch, SingleOp},
@@ -334,9 +334,22 @@ impl Uring {
             .make_select_pool(block, &self.ring, &self.dead, self.uid)
     }
 
-    pub(crate) fn make_fixed_pool(&mut self, block: BufBlock) -> Result<FixedPool, Errno> {
+    pub(crate) fn make_select_pool_fixed(
+        &mut self,
+        block: BufBlock,
+    ) -> Result<SelectPool<Fixed>, Errno> {
         self.clean_dead();
-        self.buffers.make_fixed_pool(block, &self.ring, &self.dead)
+        self.buffers
+            .make_select_pool_fixed(block, &self.ring, &self.dead, self.uid)
+    }
+
+    pub(crate) fn make_group_pool_fixed(
+        &mut self,
+        block: BufBlock,
+    ) -> Result<GroupPool<Fixed>, Errno> {
+        self.clean_dead();
+        self.buffers
+            .make_group_pool_fixed(block, &self.ring, &self.dead, self.uid)
     }
 
     fn clean_dead(&mut self) {
@@ -346,7 +359,7 @@ impl Uring {
 
         self.dead.clone().drain_for_each(|item| match item {
             Dead::SelectGroup(gid) => self.buffers.remove_select_pool(gid, &self.ring),
-            Dead::FixedSlot(slot) => self.buffers.remove_fixed_pool(slot, &self.ring),
+            Dead::FixedSlot(slot) => self.buffers.unregister_fixed_slot(slot, &self.ring),
             // SAFETY: close references no memory
             Dead::RawFd(fd) => unsafe {
                 self.prep_detached(|sqe| sqe.prep_close(fd));
@@ -378,6 +391,7 @@ impl Drop for Uring {
     }
 }
 
+#[derive(Debug)]
 enum Dead {
     SelectGroup(NonZeroU16),
     FixedSlot(u16),
@@ -393,6 +407,7 @@ enum Dead {
 /// It is filled from `Drop` impls, which can't reach the ring (that would
 /// re-enter the [`UringCore`]), so releasing is deferred to
 /// [`UringCore::clean_dead`].
+#[derive(Debug)]
 pub struct DeadList {
     queue: RefCell<Vec<Dead>>,
     empty: Cell<bool>,

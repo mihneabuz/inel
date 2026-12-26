@@ -16,7 +16,7 @@ use crate::{
         cancellation::Cancellation,
         completion::CompletionResult,
         fd::{DirectFd, IoSrc, RawSrc, UringFd},
-        group::{SelectBuf, SelectPool},
+        group::{Fix, SelectBuf, SelectPool, UnFixed},
         id::UringId,
         key::Hints,
         submission::{AnyRing, MultiOp, Op, Scratch, SingleOp},
@@ -364,7 +364,7 @@ unsafe impl<B: IoBufFixed + IoBufMut, O: Offset> Op for ReadFixed<'_, B, O> {
     }
 
     fn matches(&self, uid: UringId) -> bool {
-        self.src.matches(uid)
+        self.src.matches(uid) && self.buf.raw_matches(uid)
     }
 }
 
@@ -431,7 +431,7 @@ unsafe impl<B: IoBufFixed + IoBuf, O: Offset> Op for WriteFixed<'_, B, O> {
     }
 
     fn matches(&self, uid: UringId) -> bool {
-        self.src.matches(uid)
+        self.src.matches(uid) && self.buf.raw_matches(uid)
     }
 }
 
@@ -497,7 +497,7 @@ unsafe impl<B: IoBufFixed + IoBuf> Op for SendZc<'_, B> {
     }
 
     fn matches(&self, uid: UringId) -> bool {
-        self.src.matches(uid)
+        self.src.matches(uid) && self.buf.raw_matches(uid)
     }
 }
 
@@ -534,14 +534,14 @@ impl<U: UringProxy, B: IoBufFixed + IoBuf> SingleOp<U> for SendZc<'_, B> {
 /// Doesn't implement [`AnyRing`], since on another ring the picked buffer id
 /// would be looked up in the wrong group, so it has to be run with
 /// [`Op::run_on_unchecked`], on the ring the pool was created on.
-pub struct ReadSelect<'a, O: Offset = Current> {
+pub struct ReadSelect<'a, O: Offset = Current, F: Fix = UnFixed> {
     src: RawSrc<'a>,
-    pool: SelectPool,
+    pool: SelectPool<F>,
     offset: O,
 }
 
-impl<'a> ReadSelect<'a> {
-    pub fn new(src: &'a impl IoSrc, pool: &SelectPool) -> Self {
+impl<'a, F: Fix> ReadSelect<'a, Current, F> {
+    pub fn new(src: &'a impl IoSrc, pool: &SelectPool<F>) -> Self {
         Self {
             src: src.raw_src(),
             pool: pool.clone(),
@@ -550,8 +550,8 @@ impl<'a> ReadSelect<'a> {
     }
 }
 
-impl<'a> ReadSelect<'a, At> {
-    pub fn new_at(src: &'a impl IoSrc, pool: &SelectPool, offset: usize) -> Self {
+impl<'a, F: Fix> ReadSelect<'a, At, F> {
+    pub fn new_at(src: &'a impl IoSrc, pool: &SelectPool<F>, offset: usize) -> Self {
         Self {
             src: src.raw_src(),
             pool: pool.clone(),
@@ -562,7 +562,7 @@ impl<'a> ReadSelect<'a, At> {
 
 // SAFETY: the SQE references no memory, the kernel picks a buffer from the
 // pool, whose handle is handed over on cancel
-unsafe impl<O: Offset> Op for ReadSelect<'_, O> {
+unsafe impl<O: Offset, F: Fix> Op for ReadSelect<'_, O, F> {
     fn prep(&mut self, sqe: &mut Sqe, hints: &mut Hints, _scratch: &Scratch) {
         let size = self.pool.buf_size();
         let offset = self.offset.position();
@@ -581,8 +581,8 @@ unsafe impl<O: Offset> Op for ReadSelect<'_, O> {
     }
 }
 
-impl<U: UringProxy, O: Offset> SingleOp<U> for ReadSelect<'_, O> {
-    type Output = Result<SelectBuf, Errno>;
+impl<U: UringProxy, O: Offset, F: Fix> SingleOp<U> for ReadSelect<'_, O, F> {
+    type Output = Result<SelectBuf<F>, Errno>;
 
     fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
         match (expect_positive(&cqe), cqe.buffer_id()) {
@@ -611,13 +611,13 @@ impl<U: UringProxy, O: Offset> SingleOp<U> for ReadSelect<'_, O> {
 /// Holds its own handle to the pool, like [`ReadSelect`]. Buffers read but not
 /// taken out when the stream is dropped go back to the pool. Also like
 /// [`ReadSelect`], it has to be run with [`Op::run_on_unchecked`].
-pub struct ReadSelectMulti<'a> {
+pub struct ReadSelectMulti<'a, F: Fix = UnFixed> {
     src: RawSrc<'a>,
-    pool: SelectPool,
+    pool: SelectPool<F>,
 }
 
-impl<'a> ReadSelectMulti<'a> {
-    pub fn new(src: &'a impl IoSrc, pool: &SelectPool) -> Self {
+impl<'a, F: Fix> ReadSelectMulti<'a, F> {
+    pub fn new(src: &'a impl IoSrc, pool: &SelectPool<F>) -> Self {
         Self {
             src: src.raw_src(),
             pool: pool.clone(),
@@ -627,7 +627,7 @@ impl<'a> ReadSelectMulti<'a> {
 
 // SAFETY: the SQE references no memory, the kernel picks a buffer from the
 // pool, whose handle is handed over on cancel
-unsafe impl Op for ReadSelectMulti<'_> {
+unsafe impl<F: Fix> Op for ReadSelectMulti<'_, F> {
     fn prep(&mut self, sqe: &mut Sqe, hints: &mut Hints, _scratch: &Scratch) {
         // a length of 0 reads up to the size of the picked buffer
         sqe.prep_read_multishot(
@@ -649,8 +649,8 @@ unsafe impl Op for ReadSelectMulti<'_> {
     }
 }
 
-impl<U: UringProxy> MultiOp<U> for ReadSelectMulti<'_> {
-    type Output = Result<SelectBuf, Errno>;
+impl<U: UringProxy, F: Fix> MultiOp<U> for ReadSelectMulti<'_, F> {
+    type Output = Result<SelectBuf<F>, Errno>;
 
     fn result(&mut self, cqe: CompletionResult, _: &U) -> Option<Self::Output> {
         match (expect_positive(&cqe), cqe.buffer_id()) {
@@ -1385,18 +1385,18 @@ impl<U: UringProxy, B: IoBuf, A: SocketAddrArg> SingleOp<U> for SendTo<'_, B, A>
 /// Holds its own handle to the pool, like [`ReadSelect`]. Buffers received but
 /// not taken out when the stream is dropped go back to the pool. Also like
 /// [`ReadSelect`], it has to be run with [`Op::run_on_unchecked`].
-pub struct RecvMulti<'a> {
+pub struct RecvMulti<'a, F: Fix = UnFixed> {
     src: RawSrc<'a>,
-    pool: SelectPool,
+    pool: SelectPool<F>,
     flags: RecvFlags,
 }
 
-impl<'a> RecvMulti<'a> {
-    pub fn new(src: &'a impl IoSrc, pool: &SelectPool) -> Self {
+impl<'a, F: Fix> RecvMulti<'a, F> {
+    pub fn new(src: &'a impl IoSrc, pool: &SelectPool<F>) -> Self {
         Self::with_flags(src, pool, RecvFlags::empty())
     }
 
-    pub fn with_flags(src: &'a impl IoSrc, pool: &SelectPool, flags: RecvFlags) -> Self {
+    pub fn with_flags(src: &'a impl IoSrc, pool: &SelectPool<F>, flags: RecvFlags) -> Self {
         Self {
             src: src.raw_src(),
             pool: pool.clone(),
@@ -1407,7 +1407,7 @@ impl<'a> RecvMulti<'a> {
 
 // SAFETY: the SQE references no memory, the kernel picks a buffer from the
 // pool, whose handle is handed over on cancel
-unsafe impl Op for RecvMulti<'_> {
+unsafe impl<F: Fix> Op for RecvMulti<'_, F> {
     fn prep(&mut self, sqe: &mut Sqe, hints: &mut Hints, _scratch: &Scratch) {
         // a length of 0 receives up to the size of the picked buffer
         sqe.prep_recv_multishot(self.src.raw_fd(), ptr::null_mut(), 0, self.flags);
@@ -1425,8 +1425,8 @@ unsafe impl Op for RecvMulti<'_> {
     }
 }
 
-impl<U: UringProxy> MultiOp<U> for RecvMulti<'_> {
-    type Output = Result<SelectBuf, Errno>;
+impl<U: UringProxy, F: Fix> MultiOp<U> for RecvMulti<'_, F> {
+    type Output = Result<SelectBuf<F>, Errno>;
 
     fn result(&mut self, cqe: CompletionResult, _: &U) -> Option<Self::Output> {
         match (expect_positive(&cqe), cqe.buffer_id()) {

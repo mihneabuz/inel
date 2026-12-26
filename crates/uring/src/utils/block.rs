@@ -5,6 +5,7 @@ use core::{
 use std::{
     alloc::Layout,
     cell::{Cell, RefCell},
+    mem,
 };
 
 use allocator_api2::alloc::Allocator;
@@ -117,29 +118,36 @@ impl Drop for BufBlock {
 
 const EMPTY: u16 = u16::MAX;
 
-/// Wraps a `BufBlock` with a free list, alowing efficiently poping and pushing
-/// buffer from/to the block. Tasks can also wait for a buffer to be released
+/// Wraps a `BufBlock` with a free list, allowing efficiently popping and pushing
+/// buffers from/to the block. Tasks can also wait for a buffer to be released
 /// (see [`Self::poll_take`]).
 pub struct FreeListBlock {
     block: BufBlock,
-    next: Box<[Cell<u16>]>,
     head: Cell<u16>,
     waiters: RefCell<WaitQueue<u16>>,
 }
 
 impl FreeListBlock {
-    pub fn wrap(block: BufBlock) -> Self {
-        let count = block.count();
-        let next = (1..=count)
-            .map(|idx| Cell::new(if idx == count { EMPTY } else { idx }))
-            .collect();
+    /// Fails with `EINVAL` if the buffers are not aligned to 2 bytes, since a
+    /// free buffer holds the index of the next one in its first 2 bytes.
+    pub fn wrap(block: BufBlock) -> Result<Self, Errno> {
+        // `size` is a multiple of `align`, so this also makes it at least 2
+        if block.align() < mem::align_of::<u16>() {
+            return Err(Errno::INVAL);
+        }
 
-        Self {
+        let count = block.count();
+        for idx in 0..count {
+            let next = if idx + 1 == count { EMPTY } else { idx + 1 };
+            // SAFETY: `idx < count`, and nothing else has the memory yet
+            unsafe { Self::write_next(&block, idx, next) };
+        }
+
+        Ok(Self {
             block,
-            next,
             head: Cell::new(0),
             waiters: RefCell::new(WaitQueue::new()),
-        }
+        })
     }
 
     pub const fn count(&self) -> u16 {
@@ -150,6 +158,27 @@ impl FreeListBlock {
         self.block.size()
     }
 
+    /// The buffer after `idx` on the free list.
+    ///
+    /// # Safety
+    /// `idx` must be on the free list.
+    const unsafe fn next(&self, idx: u16) -> u16 {
+        // SAFETY: free buffers are below `count`, aligned to 2 bytes (checked in
+        // `wrap`) and hold their link, written by `wrap` or `release`
+        unsafe { self.block.get_unchecked(idx).cast::<u16>().read() }
+    }
+
+    /// Links `next` after buffer `idx`.
+    ///
+    /// # Safety
+    /// `idx` must be below `count`, and nothing else may use the buffer: it is
+    /// about to go on the free list.
+    const unsafe fn write_next(block: &BufBlock, idx: u16, next: u16) {
+        // SAFETY: in bounds and unused (see above), and `block` is aligned to 2
+        // bytes (checked in `wrap`), so the link fits and is aligned
+        unsafe { block.get_unchecked(idx).cast::<u16>().write(next) };
+    }
+
     /// Takes a free buffer, the most recently released one first since it is
     /// the most likely to still be in the cache.
     pub fn pop(&self) -> Option<(NonNull<u8>, u16)> {
@@ -158,7 +187,8 @@ impl FreeListBlock {
             return None;
         }
 
-        self.head.set(self.next[idx as usize].get());
+        // SAFETY: `idx` is the head of the free list, so on it and below `count`
+        self.head.set(unsafe { self.next(idx) });
         Some((unsafe { self.block.get_unchecked(idx) }, idx))
     }
 
@@ -168,7 +198,9 @@ impl FreeListBlock {
         match self.waiters.borrow_mut().notify(idx) {
             Ok(waker) => waker.wake(),
             Err(idx) => {
-                self.next[idx as usize].set(self.head.get());
+                // SAFETY: only valid indices are released, by the one owner of
+                // the buffer, which gives it up here
+                unsafe { Self::write_next(&self.block, idx, self.head.get()) };
                 self.head.set(idx);
             }
         }
@@ -263,7 +295,7 @@ mod tests {
     }
 
     fn free_list(count: u16, size: u32) -> FreeListBlock {
-        FreeListBlock::wrap(BufBlock::new_in(count, size, 1, Global).unwrap())
+        FreeListBlock::wrap(BufBlock::new_in(count, size, 2, Global).unwrap()).unwrap()
     }
 
     #[test]
@@ -497,10 +529,16 @@ mod tests {
     }
 
     #[test]
+    fn free_list_needs_aligned_links() {
+        let block = BufBlock::new_in(2, 4, 1, Global).unwrap();
+        assert_eq!(FreeListBlock::wrap(block).err(), Some(Errno::INVAL));
+    }
+
+    #[test]
     #[cfg_attr(miri, ignore = "65535 pops take ~40s, and only check the indices")]
     fn free_list_max_count() {
         // the last index is one below the `EMPTY` sentinel
-        let list = free_list(u16::MAX, 1);
+        let list = free_list(u16::MAX, 2);
         for idx in 0..u16::MAX {
             assert_eq!(list.pop().map(|(_, bid)| bid), Some(idx));
         }

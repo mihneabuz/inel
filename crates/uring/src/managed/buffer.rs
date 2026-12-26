@@ -8,7 +8,8 @@ use rustix::io_uring::iovec;
 
 use crate::managed::{
     cancellation::Cancellation,
-    group::{FixedBuf, SelectBuf},
+    group::{Fix, Fixed, GroupBuf, SelectBuf},
+    id::UringId,
 };
 
 /// A buffer that can be converted to/from a raw form.
@@ -184,6 +185,11 @@ pub unsafe trait IoBufMut: RawBuf {
 pub unsafe trait IoBufFixed: RawBuf {
     /// The fixed buffer table slot the buffer lives in.
     fn raw_fixed_slot(raw: &Self::Raw) -> u16;
+
+    /// Whether the buffer is registered in the ring with `uid`, for the debug
+    /// check of [`Op::matches`](crate::managed::Op::matches). Not needed for
+    /// safety: on another ring the kernel fails the op with `EFAULT`.
+    fn raw_matches(raw: &Self::Raw, uid: UringId) -> bool;
 }
 
 pub trait IoBufExt: RawBuf {
@@ -367,6 +373,10 @@ unsafe impl<B: IoBufFixed, R> IoBufFixed for View<B, R> {
     fn raw_fixed_slot(raw: &Self::Raw) -> u16 {
         B::raw_fixed_slot(&raw.raw)
     }
+
+    fn raw_matches(raw: &Self::Raw, uid: UringId) -> bool {
+        B::raw_matches(&raw.raw, uid)
+    }
 }
 
 /// A buffer which accumulates reads.
@@ -423,22 +433,27 @@ impl DerefMut for Accumulating {
     }
 }
 
-impl RawBufSelf for FixedBuf {
+impl<F: Fix> RawBufSelf for GroupBuf<F> {
     fn cancel(self) -> Cancellation {
         self.into_cancel()
     }
 }
 
 /// Both regions are inside the buffer, which is part of its pool's block, and
-/// the whole block is registered in `slot` until the block drops.
-unsafe impl IoBufFixed for FixedBuf {
+/// the whole block is registered in the slot until the pool's group drops,
+/// which the buffer keeps alive.
+unsafe impl IoBufFixed for GroupBuf<Fixed> {
     fn raw_fixed_slot(raw: &Self::Raw) -> u16 {
-        raw.slot()
+        raw.fixed_slot()
+    }
+
+    fn raw_matches(raw: &Self::Raw, uid: UringId) -> bool {
+        raw.matches(uid)
     }
 }
 
 /// Writes send `[0..len)`.
-unsafe impl IoBuf for FixedBuf {
+unsafe impl<F: Fix> IoBuf for GroupBuf<F> {
     fn raw_buf(raw: &Self::Raw) -> (*const u8, usize) {
         (raw.as_ptr(), raw.len())
     }
@@ -446,7 +461,7 @@ unsafe impl IoBuf for FixedBuf {
 
 /// Reads fill the whole buffer and set `len` to the number of bytes read, like
 /// a `Vec<u8>` that never grows.
-unsafe impl IoBufMut for FixedBuf {
+unsafe impl<F: Fix> IoBufMut for GroupBuf<F> {
     fn raw_buf_mut(raw: &mut Self::Raw) -> (*mut u8, usize) {
         (raw.as_ptr_mut(), raw.capacity())
     }
@@ -458,7 +473,7 @@ unsafe impl IoBufMut for FixedBuf {
 
 /// Holding the buffer keeps it out of the ring, so the kernel can't pick it
 /// for another read while a write still sends it.
-impl RawBufSelf for SelectBuf {
+impl<F: Fix> RawBufSelf for SelectBuf<F> {
     fn cancel(self) -> Cancellation {
         self.into_cancel()
     }
@@ -466,9 +481,22 @@ impl RawBufSelf for SelectBuf {
 
 /// Writes send what the read put in it. Reads aren't supported, the kernel
 /// picks select buffers itself.
-unsafe impl IoBuf for SelectBuf {
+unsafe impl<F: Fix> IoBuf for SelectBuf<F> {
     fn raw_buf(raw: &Self::Raw) -> (*const u8, usize) {
         (raw.as_ptr(), raw.len())
+    }
+}
+
+/// The region is inside the buffer, which is part of its group's block, and
+/// the whole block is registered in the slot until the group is freed, which
+/// the buffer's handle prevents.
+unsafe impl IoBufFixed for SelectBuf<Fixed> {
+    fn raw_fixed_slot(raw: &Self::Raw) -> u16 {
+        raw.fixed_slot()
+    }
+
+    fn raw_matches(raw: &Self::Raw, uid: UringId) -> bool {
+        raw.matches(uid)
     }
 }
 
@@ -545,6 +573,10 @@ impl<B: IoBuf> InFlight<B> {
 impl<B: IoBufFixed> InFlight<B> {
     pub fn raw_fixed_slot(&self) -> u16 {
         B::raw_fixed_slot(&self.raw)
+    }
+
+    pub fn raw_matches(&self, uid: UringId) -> bool {
+        B::raw_matches(&self.raw, uid)
     }
 }
 
