@@ -4,7 +4,7 @@ use rustix::io_uring::*;
 
 use crate::{
     managed::{cancellation::Cancellation, key::Key},
-    sys::Cqe,
+    sys::{Cqe, IORING_CQE_F_BUF_MORE},
     utils::{Deque, UnsafeSlab},
 };
 
@@ -13,15 +13,16 @@ use crate::{
 /// Returns `None` if the source SQE was marked as detached, otherwise returns a pair
 /// of [`Key`], which can be used to identify the SQE, and [`CompletionResult`] which
 /// contains the actual result and flags from `cqe`.
-pub const fn parse_cqe(cqe: &Cqe) -> Option<(Key, CompletionResult)> {
+pub const fn parse_cqe(cqe: &Cqe) -> Option<(Key, CompResult)> {
     let key = Key::from_raw(cqe.user_data());
     if key.should_ignore() {
         return None;
     }
 
-    let result = CompletionResult {
+    let result = CompResult {
         res: cqe.result(),
         flags: cqe.flags(),
+        offset: 0,
     };
 
     Some((key, result))
@@ -31,12 +32,13 @@ pub const fn parse_cqe(cqe: &Cqe) -> Option<(Key, CompletionResult)> {
 ///
 /// It contains the return value and flags of a CQE, with some helpers for reading them.
 #[derive(Clone, Copy)]
-pub struct CompletionResult {
+pub struct CompResult {
     res: i32,
     flags: IoringCqeFlags,
+    offset: u32,
 }
 
-impl CompletionResult {
+impl CompResult {
     /// The raw i32 result of the CQE.
     pub const fn result(&self) -> i32 {
         self.res
@@ -52,6 +54,12 @@ impl CompletionResult {
         self.flags.contains(IoringCqeFlags::NOTIF)
     }
 
+    /// Returns true if the CQE contains an incremental select buffer completion,
+    /// and the contained buffer id will be reused by the next completion.
+    pub const fn has_buf_more(&self) -> bool {
+        self.flags.bits() & IORING_CQE_F_BUF_MORE != 0
+    }
+
     /// Returns the buffer id associated with this completion.
     pub fn buffer_id(&self) -> Option<u16> {
         self.flags
@@ -59,9 +67,31 @@ impl CompletionResult {
             .then_some((self.flags.bits() >> IORING_CQE_BUFFER_SHIFT) as u16)
     }
 
+    /// The offset of the data in the buffer, for incremental buffer groups.
+    pub const fn offset(&self) -> u32 {
+        self.offset
+    }
+
+    pub const fn set_offset(&mut self, off: u32) {
+        self.offset = off;
+    }
+
     #[cfg(test)]
     pub const fn raw(res: i32, flags: IoringCqeFlags) -> Self {
-        Self { res, flags }
+        Self {
+            res,
+            flags,
+            offset: 0,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+pub struct CompExtra {}
+
+impl CompExtra {
+    pub const fn empty() -> Self {
+        Self {}
     }
 }
 
@@ -132,8 +162,8 @@ impl Completions {
 
     /// Push a new `result` to the entry identified by `key`.
     /// Returns whether the result was stored for the op.
-    pub fn notify(&mut self, key: &Key, result: CompletionResult) -> bool {
-        self.with_completion(key, move |comp| comp.try_notify(result))
+    pub fn notify(&mut self, key: &Key, result: CompResult, extra: CompExtra) -> bool {
+        self.with_completion(key, move |comp| comp.try_notify(result, extra))
     }
 
     /// Attempt to cancel the entry identified by `key`.
@@ -141,7 +171,7 @@ impl Completions {
     /// Returns whether the initial SQE is still active in the kernel.
     pub fn cancel<F>(&mut self, key: &Key, handle: Cancellation, unread: F) -> bool
     where
-        F: FnMut(CompletionResult),
+        F: FnMut(CompResult),
     {
         self.with_completion(key, move |comp| comp.try_cancel(handle, unread))
     }
@@ -152,7 +182,7 @@ impl Completions {
     }
 
     /// Pop the next result of the entry identified by `key`.
-    pub fn result(&mut self, key: &Key) -> Option<CompletionResult> {
+    pub fn result(&mut self, key: &Key) -> Option<(CompResult, CompExtra)> {
         self.with_completion(key, move |comp| comp.take_result())
     }
 }
@@ -177,11 +207,11 @@ impl Completions {
 enum CompletionHandler {
     Single {
         waker: Waker,
-        slot: Option<CompletionResult>,
+        slot: Option<CompResult>,
     },
     Multi {
         waker: Waker,
-        queue: Deque<CompletionResult>,
+        queue: Deque<(CompResult, CompExtra)>,
     },
     Cancelled {
         handle: Cancellation,
@@ -205,7 +235,7 @@ impl CompletionHandler {
 
     /// Push a new `result` to the handler.
     /// Returns whether the result was stored.
-    fn try_notify(&mut self, result: CompletionResult) -> bool {
+    fn try_notify(&mut self, result: CompResult, extra: CompExtra) -> bool {
         match self {
             Self::Single { waker, slot } => {
                 if let Some(first) = slot {
@@ -224,7 +254,7 @@ impl CompletionHandler {
             }
             Self::Multi { waker, queue } => {
                 waker.wake_by_ref();
-                queue.push(result);
+                queue.push((result, extra));
                 true
             }
             Self::Cancelled { handle } => {
@@ -244,7 +274,7 @@ impl CompletionHandler {
     /// result, in which case it is also moved to the finished state.
     fn try_cancel<F>(&mut self, handle: Cancellation, mut unread: F) -> bool
     where
-        F: FnMut(CompletionResult),
+        F: FnMut(CompResult),
     {
         match self {
             Self::Single { slot, .. } => match slot.take() {
@@ -267,8 +297,8 @@ impl CompletionHandler {
                 let mut done = false;
 
                 while let Some(result) = queue.pop() {
-                    done |= !result.has_more();
-                    unread(result);
+                    done |= !result.0.has_more();
+                    unread(result.0);
                 }
 
                 if done {
@@ -286,14 +316,14 @@ impl CompletionHandler {
 
     /// Pop the next result from the handler.
     /// If it is the last one, also moves the handler to the finished state.
-    fn take_result(&mut self) -> Option<CompletionResult> {
+    fn take_result(&mut self) -> Option<(CompResult, CompExtra)> {
         let res = match self {
-            Self::Single { slot, .. } => slot.take(),
+            Self::Single { slot, .. } => slot.take().map(|res| (res, CompExtra::empty())),
             Self::Multi { queue, .. } => queue.pop(),
             _ => unreachable!("Cannot get result from this state"),
         };
 
-        if res.is_some_and(|res| !res.has_more()) {
+        if res.is_some_and(|res| !res.0.has_more()) {
             *self = Self::Finished;
         }
 

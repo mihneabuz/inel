@@ -46,6 +46,13 @@ pub const FILE_INDEX_ALLOC: u32 = u32::MAX;
 /// `IORING_TIMEOUT_MULTISHOT`, not yet exposed by rustix.
 pub const TIMEOUT_MULTISHOT: IoringTimeoutFlags = IoringTimeoutFlags::from_bits_retain(1 << 6);
 
+/// `IOU_PBUF_RING_INC`, not yet exposed by rustix: registers a buffer ring
+/// whose buffers the kernel consumes incrementally.
+pub const IOU_PBUF_RING_INC: u16 = 2;
+
+/// `IORING_CQE_F_BUF_MORE`, not yet exposed by rustix.
+pub const IORING_CQE_F_BUF_MORE: u32 = 16;
+
 /// The 32-bit poll mask, with the halves swapped on big endian as the kernel
 /// expects.
 #[allow(
@@ -823,6 +830,20 @@ impl Sqe {
             0,
         );
         self.0.op_flags.recv_flags = flags;
+    }
+
+    /// Receives into buffers picked from the group set with
+    /// [`Sqe::buffer_select`], as many as the data fills, up to `len` bytes
+    /// (0 for no limit).
+    pub const fn prep_recv_bundle(&mut self, sockfd: RawFd, len: usize, flags: RecvFlags) {
+        self.prep_recv(sockfd, ptr::null_mut(), len, flags);
+        self.add_ioprio(IoringRecvFlags::BUNDLE.bits());
+    }
+
+    /// Like [`Sqe::prep_recv_bundle`], posting a CQE per receive.
+    pub const fn prep_recv_bundle_multishot(&mut self, sockfd: RawFd, flags: RecvFlags) {
+        self.prep_recv_bundle(sockfd, 0, flags);
+        self.add_ioprio(IoringRecvFlags::MULTISHOT.bits());
     }
 
     /// Like [`Sqe::prep_recv`], posting a CQE per receive; needs

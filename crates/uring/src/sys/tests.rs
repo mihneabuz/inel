@@ -700,3 +700,85 @@ fn socket_encoding() {
         FILE_INDEX_ALLOC
     );
 }
+
+/// What a buffer-select read that fails after picking a buffer reports, and
+/// whether the buffer was consumed: `(cqe flags, bid the next read picks)`.
+/// Buffer 0 is unreadable memory, so the read fails with `EFAULT`.
+#[cfg(not(any(miri, inel_fake)))]
+fn fault_after_select(fd: &OwnedFd, offset: u64, flags: u16) -> (Completion, Completion) {
+    use rustix::mm::{self, MapFlags, ProtFlags};
+
+    use super::IoBufRing;
+
+    let mut ring = ring();
+    let bufs = IoBufRing::new(2);
+    let mut good = [0u8; 64];
+    // SAFETY: a fresh private mapping, unmapped below
+    let bad =
+        unsafe { mm::mmap_anonymous(ptr::null_mut(), 4096, ProtFlags::empty(), MapFlags::PRIVATE) }
+            .unwrap();
+    // SAFETY: the kernel only faults on `bad`, and `good` outlives the ring
+    unsafe {
+        bufs.add(0, bad.cast(), 64);
+        bufs.add(1, good.as_mut_ptr(), 64);
+        bufs.advance();
+        ring.register_buf_ring(&bufs, 7, flags).unwrap();
+    }
+
+    let mut read = |user_data| {
+        push(&mut ring, |sqe| {
+            sqe.prep_read(fd.as_raw_fd(), ptr::null_mut(), 64, offset);
+            sqe.buffer_select(7);
+            sqe.user_data(user_data);
+        });
+        reap(&mut ring, 1).remove(0)
+    };
+    let failed = read(1);
+    let next = read(2);
+    // SAFETY: the ring is unregistered when dropped, nothing reads `bad` after
+    unsafe {
+        ring.unregister_buf_ring(7).unwrap();
+        mm::munmap(bad, 4096).unwrap();
+    }
+    (failed, next)
+}
+
+/// A read that fails after picking a buffer only reports it when it consumed
+/// it: a pollable fd puts the buffer back (it is picked again), while a regular
+/// file commits the whole buffer when it picks it, so the failure carries the
+/// bid (without `BUF_MORE`, even on an incremental ring) and the next read gets
+/// the next buffer. Can't fault on the fake, so real kernel only.
+#[test]
+#[cfg(not(any(miri, inel_fake)))]
+fn failed_select_read_reports_only_a_consumed_buffer() {
+    use super::{IORING_CQE_F_BUF_MORE, IOU_PBUF_RING_INC};
+
+    let bid = |cqe: &Completion| {
+        cqe.flags
+            .contains(IoringCqeFlags::BUFFER)
+            .then_some((cqe.flags.bits() >> IORING_CQE_BUFFER_SHIFT) as u16)
+    };
+    let buf_more = |cqe: &Completion| cqe.flags.bits() & IORING_CQE_F_BUF_MORE != 0;
+
+    let (rx, tx) = pipe();
+    let file = rustix::fs::memfd_create("select", rustix::fs::MemfdFlags::empty()).unwrap();
+    io::write(&file, &[1; 256]).unwrap();
+
+    for flags in [0, IOU_PBUF_RING_INC] {
+        io::write(&tx, &[1; 256]).unwrap();
+        let (failed, next) = fault_after_select(&rx, u64::MAX, flags);
+        assert_eq!(failed.res, err(Errno::FAULT));
+        assert_eq!(bid(&failed), None);
+        // buffer 0 is still at the head
+        assert_eq!(next.res, err(Errno::FAULT));
+        assert_eq!(bid(&next), None);
+
+        let (failed, next) = fault_after_select(&file, 0, flags);
+        assert_eq!(failed.res, err(Errno::FAULT));
+        assert_eq!(bid(&failed), Some(0));
+        assert!(!buf_more(&failed));
+        // buffer 0 was consumed
+        assert_eq!(next.res, 64);
+        assert_eq!(bid(&next), Some(1));
+    }
+}

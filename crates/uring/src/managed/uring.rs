@@ -11,14 +11,14 @@ use crate::{
     managed::{
         UringProxy,
         cancellation::Cancellation,
-        completion::{CompletionResult, Completions, parse_cqe},
-        group::{BufManager, Fixed, GroupPool, SelectPool},
+        completion::{CompExtra, CompResult, Completions, parse_cqe},
+        group::{BufManager, BufRingConfig, BufRingGroup, FixedSlot},
         id::UringId,
         key::{Hints, Key},
         submission::{MultiOp, Op, Scratch, SingleOp},
     },
     sys::{IoUring, Sqe},
-    utils::BufBlock,
+    utils::{BufBlock, Handle},
 };
 
 /// Configuration for a [`Uring`], created with [`Uring::options`].
@@ -257,19 +257,14 @@ impl Uring {
         self.comp.update(key, waker);
     }
 
-    pub fn result(&mut self, key: &Key) -> Option<CompletionResult> {
+    pub fn result(&mut self, key: &Key) -> Option<(CompResult, CompExtra)> {
         self.comp.result(key)
     }
 
     pub fn cancel(&mut self, key: &Key, handle: Cancellation, entry: bool) {
         let pending = self.comp.cancel(key, handle, |missed| {
-            if let Some(gid) = key.hints().used_group_id() {
-                self.buffers.handle_lost(gid, &missed);
-            }
-
-            if key.hints().creates_any_fd() {
-                self.dead.add_lost_fd(&key.hints(), &missed);
-            }
+            self.buffers.handle_lost(&key.hints(), &missed);
+            self.dead.add_lost_fd(&key.hints(), &missed);
         });
 
         if pending && entry {
@@ -291,24 +286,25 @@ impl Uring {
             .expect(Self::FAILED_TO_ENTER_ERROR);
 
         self.ring.for_each_cqe(|cqe| {
-            let Some((key, result)) = parse_cqe(cqe) else {
+            let Some((key, mut result)) = parse_cqe(cqe) else {
                 return;
             };
 
-            let stored = self.comp.notify(&key, result);
+            if key.hints().is_incremental()
+                && let Some(off) = self.buffers.handle_incremental(&key.hints(), &result)
+            {
+                result.set_offset(off);
+            }
+
+            let stored = self.comp.notify(&key, result, CompExtra::empty());
 
             if !result.has_more() {
                 self.active -= 1;
             }
 
             if !stored {
-                if let Some(gid) = key.hints().used_group_id() {
-                    self.buffers.handle_lost(gid, &result);
-                }
-
-                if key.hints().creates_any_fd() {
-                    self.dead.add_lost_fd(&key.hints(), &result);
-                }
+                self.buffers.handle_lost(&key.hints(), &result);
+                self.dead.add_lost_fd(&key.hints(), &result);
             }
         });
 
@@ -328,28 +324,26 @@ impl Uring {
         }
     }
 
-    pub(crate) fn make_select_pool(&mut self, block: BufBlock) -> Result<SelectPool, Errno> {
+    /// # Safety
+    /// `block` must outlive the returned slot and every op using it.
+    pub(crate) unsafe fn register_fixed(&mut self, block: &BufBlock) -> Result<FixedSlot, Errno> {
         self.clean_dead();
-        self.buffers
-            .make_select_pool(block, &self.ring, &self.dead, self.uid)
+        // SAFETY: forwarded to the caller
+        unsafe {
+            self.buffers
+                .register_fixed(block, &self.ring, &self.dead, self.uid)
+        }
     }
 
-    pub(crate) fn make_select_pool_fixed(
+    pub(crate) fn make_buf_ring(
         &mut self,
         block: BufBlock,
-    ) -> Result<SelectPool<Fixed>, Errno> {
+        fixed: Option<FixedSlot>,
+        config: BufRingConfig,
+    ) -> Result<Handle<BufRingGroup>, Errno> {
         self.clean_dead();
         self.buffers
-            .make_select_pool_fixed(block, &self.ring, &self.dead, self.uid)
-    }
-
-    pub(crate) fn make_group_pool_fixed(
-        &mut self,
-        block: BufBlock,
-    ) -> Result<GroupPool<Fixed>, Errno> {
-        self.clean_dead();
-        self.buffers
-            .make_group_pool_fixed(block, &self.ring, &self.dead, self.uid)
+            .make_buf_ring(block, fixed, config, &self.ring, &self.dead, self.uid)
     }
 
     fn clean_dead(&mut self) {
@@ -358,7 +352,7 @@ impl Uring {
         }
 
         self.dead.clone().drain_for_each(|item| match item {
-            Dead::SelectGroup(gid) => self.buffers.remove_select_pool(gid, &self.ring),
+            Dead::SelectGroup(gid) => self.buffers.remove_buf_ring(gid, &self.ring),
             Dead::FixedSlot(slot) => self.buffers.unregister_fixed_slot(slot, &self.ring),
             // SAFETY: close references no memory
             Dead::RawFd(fd) => unsafe {
@@ -426,7 +420,8 @@ impl DeadList {
         self.empty.set(false);
     }
 
-    fn add_lost_fd(&self, hints: &Hints, result: &CompletionResult) {
+    #[cold]
+    fn add_lost_fd(&self, hints: &Hints, result: &CompResult) {
         let raw = result.result();
         if raw < 0 {
             return;

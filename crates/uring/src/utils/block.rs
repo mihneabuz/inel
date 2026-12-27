@@ -158,6 +158,11 @@ impl FreeListBlock {
         self.block.size()
     }
 
+    /// The underlying memory, e.g. to register it.
+    pub const fn block(&self) -> &BufBlock {
+        &self.block
+    }
+
     /// The buffer after `idx` on the free list.
     ///
     /// # Safety

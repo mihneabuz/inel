@@ -78,7 +78,7 @@ use rustix::{
     net::{self, AddressFamily, Protocol, SocketAddrAny, SocketFlags, SocketType},
 };
 
-use super::{FILE_INDEX_ALLOC, TIMEOUT_MULTISHOT};
+use super::{FILE_INDEX_ALLOC, IORING_CQE_F_BUF_MORE, IOU_PBUF_RING_INC, TIMEOUT_MULTISHOT};
 
 // Ring layout. Both rings share one allocation (IORING_FEAT_SINGLE_MMAP).
 const SQ_HEAD: u32 = 0;
@@ -614,6 +614,10 @@ enum Op {
         select: Option<u16>,
         /// Keeps receiving (into a new buffer each time) until EOF or an error.
         multishot: bool,
+        /// Receives into several buffers of the group (`IORING_RECVSEND_BUNDLE`):
+        /// after `buf`, the ones in `more`, picked with it.
+        bundle: bool,
+        more: Vec<(UserPtr, u32)>,
     },
     Shutdown {
         fd: Resolved,
@@ -708,6 +712,33 @@ impl Op {
         Ok(())
     }
 
+    /// Whether the kernel can poll the file, which decides when a picked
+    /// buffer is committed, like `io_file_can_poll`: a pollable read commits
+    /// what it read once it completes (and puts the buffer back if it fails),
+    /// any other one commits the whole picked buffer as it picks it. Decided by
+    /// file type, like the multishot check; receives are on sockets anyway
+    /// (which miri can't `fstat`).
+    fn can_poll(&self) -> bool {
+        let Self::Read { fd, .. } = self else {
+            return true;
+        };
+        let stat = fd.as_fd().and_then(fs::fstat);
+        !stat.is_ok_and(|stat| {
+            matches!(
+                fs::FileType::from_raw_mode(stat.st_mode),
+                fs::FileType::RegularFile | fs::FileType::Directory
+            )
+        })
+    }
+
+    /// The length of the buffer a read picked.
+    const fn picked_len(&self) -> u32 {
+        match self {
+            Self::Read { len, .. } | Self::Recv { len, .. } => *len,
+            _ => 0,
+        }
+    }
+
     /// Stream I/O must wait for readiness instead of blocking the kernel
     /// thread.
     fn readiness(&self) -> Option<(&Resolved, epoll::EventFlags)> {
@@ -735,6 +766,33 @@ impl Op {
         }
     }
 
+    /// How many of the picked buffers a result of `res` consumed: one, or
+    /// for a bundle every buffer it filled, and none (or reported) when it
+    /// received nothing, like the kernel.
+    fn used_bufs(&self, selected: Option<(u16, u16)>, res: i32) -> (Option<(u16, u16)>, u16) {
+        let Self::Recv {
+            bundle: true,
+            len,
+            more,
+            ..
+        } = self
+        else {
+            return (selected, 1);
+        };
+        let Ok(mut left) = u32::try_from(res) else {
+            return (None, 0);
+        };
+        let mut count = 0;
+        for buf_len in std::iter::once(*len).chain(more.iter().map(|&(_, len)| len)) {
+            if left == 0 {
+                break;
+            }
+            left -= left.min(buf_len);
+            count += 1;
+        }
+        (selected.filter(|_| count > 0), count)
+    }
+
     const fn is_multishot(&self) -> bool {
         matches!(
             self,
@@ -758,6 +816,9 @@ struct BufRing {
     base: UserPtr,
     mask: u16,
     head: u16,
+    /// Registered with `IOU_PBUF_RING_INC`: a buffer is consumed a bit at a
+    /// time, the rest staying at the head (its entry updated in place).
+    incremental: bool,
 }
 
 struct PickedBuf {
@@ -767,8 +828,54 @@ struct PickedBuf {
 }
 
 impl BufRing {
+    /// The entry `n` places after the head.
+    const fn entry(&self, n: u16) -> *mut io_uring_buf {
+        // SAFETY: masked, so within the registered ring
+        unsafe {
+            self.base
+                .0
+                .cast::<io_uring_buf>()
+                .add((self.head.wrapping_add(n) & self.mask) as usize)
+        }
+    }
+
+    /// Consumes `res` bytes of an incremental ring from the head, like the
+    /// kernel's `io_kbuf_inc_commit`: the buffers they fill are done, and a
+    /// partly filled one stays at the head, with its entry moved past the
+    /// bytes. Returns whether one did (`IORING_CQE_F_BUF_MORE`), which a read
+    /// of 0 bytes also leaves.
+    fn commit_incremental(&mut self, mut res: u32) -> bool {
+        loop {
+            let entry = self.entry(0);
+            // SAFETY: the user keeps the ring valid while it's registered, and
+            // doesn't touch an entry until the kernel moved past it
+            let used = unsafe {
+                let len = (&raw const (*entry).len).read();
+                let used = res.min(len);
+                if used < len || used == 0 {
+                    let addr = &raw mut (*entry).addr.ptr;
+                    addr.write(addr.read().byte_add(used as usize));
+                    (&raw mut (*entry).len).write(len - used);
+                    return true;
+                }
+                (&raw mut (*entry).len).write(0);
+                used
+            };
+            self.head = self.head.wrapping_add(1);
+            res -= used;
+            if res == 0 {
+                return false;
+            }
+        }
+    }
+
     /// The buffer at the head, without consuming it.
     fn peek(&self) -> Option<PickedBuf> {
+        self.peek_nth(0)
+    }
+
+    /// The `n`th buffer from the head, without consuming it.
+    fn peek_nth(&self, n: u16) -> Option<PickedBuf> {
         let base = self.base.0;
         // SAFETY: the user keeps the ring memory valid while it's registered.
         // The tail overlaps `resv` of the first entry and is only accessed
@@ -777,12 +884,10 @@ impl BufRing {
         unsafe {
             let tail_offset = mem::offset_of!(buf_ring_tail_struct, tail);
             let tail = AtomicU16::from_ptr(base.add(tail_offset).cast()).load(Ordering::Acquire);
-            if tail == self.head {
+            if tail.wrapping_sub(self.head) <= n {
                 return None;
             }
-            let entry = base
-                .cast::<io_uring_buf>()
-                .add((self.head & self.mask) as usize);
+            let entry = self.entry(n);
             Some(PickedBuf {
                 addr: UserPtr((&raw const (*entry).addr.ptr).read().cast()),
                 len: (&raw const (*entry).len).read(),
@@ -839,17 +944,36 @@ struct State {
 }
 
 impl State {
-    /// Consumes the buffer a read picked (`(bgid, bid)`), returning the CQE
+    /// Consumes the buffers a read of `res` picked from the head of group
+    /// `bgid` (`selected` is `(bgid, bid)`, `bid` the first one): `count`
+    /// whole buffers, or `res` bytes of an incremental ring. Returns the CQE
     /// flags that tell the user which one it was.
-    fn consume_buf(&mut self, selected: Option<(u16, u16)>) -> IoringCqeFlags {
+    fn consume_bufs(
+        &mut self,
+        selected: Option<(u16, u16)>,
+        count: u16,
+        res: i32,
+    ) -> IoringCqeFlags {
         let Some((bgid, bid)) = selected else {
             return IoringCqeFlags::empty();
         };
-        if let Some(ring) = self.buf_rings.get_mut(&bgid) {
-            ring.head = ring.head.wrapping_add(1);
+        let mut flags = IoringCqeFlags::BUFFER
+            | IoringCqeFlags::from_bits_retain(u32::from(bid) << IORING_CQE_BUFFER_SHIFT);
+        let Some(ring) = self.buf_rings.get_mut(&bgid) else {
+            return flags;
+        };
+        if !ring.incremental {
+            ring.head = ring.head.wrapping_add(count);
+            return flags;
         }
-        IoringCqeFlags::BUFFER
-            | IoringCqeFlags::from_bits_retain(u32::from(bid) << IORING_CQE_BUFFER_SHIFT)
+        // a failed read leaves the buffer where it is, and reports none
+        let Ok(res) = u32::try_from(res) else {
+            return IoringCqeFlags::empty();
+        };
+        if ring.commit_incremental(res) {
+            flags |= IoringCqeFlags::from_bits_retain(IORING_CQE_F_BUF_MORE);
+        }
+        flags
     }
 
     /// The file an SQE names, either a regular fd or (`IOSQE_FIXED_FILE`) a
@@ -1039,9 +1163,8 @@ impl Kernel {
     // ---- provided buffer rings ------------------------------------------
 
     fn register_buf_ring(&self, reg: &io_uring_buf_reg) -> Result<(), Errno> {
-        // mmap'ed rings (IOU_PBUF_RING_MMAP) and incremental consumption
-        // aren't supported yet
-        if reg.flags != 0 || reg.resv != [0; 3] {
+        // mmap'ed rings (IOU_PBUF_RING_MMAP) aren't supported yet
+        if reg.flags & !IOU_PBUF_RING_INC != 0 || reg.resv != [0; 3] {
             return Err(Errno::INVAL);
         }
         if !reg.ring_entries.is_power_of_two() || reg.ring_entries > 1 << 15 {
@@ -1065,6 +1188,7 @@ impl Kernel {
                 base: UserPtr(base),
                 mask: (reg.ring_entries - 1) as u16,
                 head: 0,
+                incremental: reg.flags & IOU_PBUF_RING_INC != 0,
             },
         );
         Ok(())
@@ -1607,14 +1731,23 @@ impl Kernel {
                 }
 
                 IoringOp::Recv => {
-                    // no bundles or other flags
+                    // no flags but multishot and bundles
                     let multishot = IoringRecvFlags::MULTISHOT.bits();
+                    let bundle = IoringRecvFlags::BUNDLE.bits();
                     let ioprio = sqe.ioprio.ioprio;
-                    if op_flags != 0 || ioprio & !multishot != 0 || off != 0 || file_index != 0 {
+                    if op_flags != 0
+                        || ioprio & !(multishot | bundle) != 0
+                        || off != 0
+                        || file_index != 0
+                    {
                         return Err(Errno::INVAL);
                     }
                     let select = sqe.flags.contains(IoringSqeFlags::BUFFER_SELECT);
                     let multishot = ioprio & multishot != 0;
+                    let bundle = ioprio & bundle != 0;
+                    if bundle && !select {
+                        return Err(Errno::INVAL);
+                    }
                     // a multishot receive picks a buffer for each one, up to
                     // its whole size
                     if multishot && (!select || len != 0) {
@@ -1629,6 +1762,8 @@ impl Kernel {
                         len,
                         select: select.then_some(buf_group),
                         multishot,
+                        bundle,
+                        more: Vec::new(),
                     }))
                 }
 
@@ -2053,6 +2188,27 @@ impl Kernel {
             }
             selected = Some((bgid, picked.bid));
         }
+        if let Op::Recv {
+            select: Some(bgid),
+            bundle: true,
+            ref mut more,
+            ..
+        } = op
+        {
+            // a random number of the buffers after the first, to see bundles
+            // of any size
+            let available = {
+                let ring = &state.buf_rings[&bgid];
+                (1..).take_while(|&n| ring.peek_nth(n).is_some()).count()
+            };
+            let count = state.rng.below(available + 1);
+            let ring = &state.buf_rings[&bgid];
+            more.clear();
+            more.extend((1..=count as u16).map(|n| {
+                let picked = ring.peek_nth(n).unwrap();
+                (picked.addr, picked.len)
+            }));
+        }
         drop(state);
 
         // SAFETY: the SQE contract guarantees user memory stays valid
@@ -2092,16 +2248,25 @@ impl Kernel {
                 req.status = Status::Queued;
                 req.rearmed = true;
                 state.ready.push(id);
-                let flags = state.consume_buf(selected) | IoringCqeFlags::MORE;
+                let (selected, count) = op.used_bufs(selected, n);
+                let flags = state.consume_bufs(selected, count, n) | IoringCqeFlags::MORE;
                 self.post_flags(&mut state, user_data, n, flags, false);
             }
             res => {
                 let req = state.requests.remove(&id).unwrap();
                 let res = res.unwrap_or_else(|err| -err.raw_os_error());
-                // a single read consumes the picked buffer even if it failed,
-                // the final CQE of a multishot one (EOF or an error) leaves it
+                // the final CQE of a multishot read (EOF or an error) leaves the
+                // buffer. A single one that can't be polled committed all of it
+                // when it picked it, even if it failed, while a pollable one
+                // commits what it read, and puts it back if it failed.
                 let selected = selected.filter(|_| !op.is_multishot());
-                let flags = state.consume_buf(selected);
+                let commit = match selected {
+                    Some(_) if !op.can_poll() => op.picked_len() as i32,
+                    _ => res,
+                };
+                let selected = selected.filter(|_| commit >= 0);
+                let (selected, count) = op.used_bufs(selected, commit);
+                let flags = state.consume_bufs(selected, count, commit);
                 self.finish(&mut state, req, res, flags);
             }
         }
@@ -2216,6 +2381,10 @@ unsafe fn execute(op: &Op) -> Result<i32, Errno> {
             if off == u64::MAX {
                 io::read(fd, buf)?.0.len()
             } else {
+                // like the kernel, which miri can't ask
+                if fs::FileType::from_raw_mode(fs::fstat(fd)?.st_mode) == fs::FileType::Directory {
+                    return Err(Errno::ISDIR);
+                }
                 io::pread(fd, buf, off)?.0.len()
             }
         }
@@ -2338,10 +2507,28 @@ unsafe fn execute(op: &Op) -> Result<i32, Errno> {
         }
 
         Op::Recv {
-            ref fd, buf, len, ..
+            ref fd,
+            buf,
+            len,
+            ref more,
+            ..
         } => {
-            let buf = unsafe { user_slice_mut::<MaybeUninit<u8>>(buf, len) }?;
-            net::recv(fd.as_fd()?, buf, RecvFlags::DONTWAIT)?.0.0.len()
+            let fd = fd.as_fd()?;
+            let mut total = 0;
+            // a bundle goes on to the next buffer while the data fills them
+            for (buf, len) in std::iter::once((buf, len)).chain(more.iter().copied()) {
+                let buf = unsafe { user_slice_mut::<MaybeUninit<u8>>(buf, len) }?;
+                let got = match net::recv(fd, buf, RecvFlags::DONTWAIT) {
+                    Ok(((got, _), _)) => got.len(),
+                    Err(Errno::AGAIN) if total > 0 => break,
+                    Err(err) => return Err(err),
+                };
+                total += got;
+                if got < len as usize {
+                    break;
+                }
+            }
+            total
         }
 
         Op::Shutdown { ref fd, how } => {

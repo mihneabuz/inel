@@ -8,6 +8,7 @@ const BUF_GROUP_ID_MASK: u64 = (u16::MAX as u64) << BUF_GROUP_OFFSET;
 const FLAGS_OFFSET: u64 = BUF_GROUP_OFFSET + 16;
 const CREATES_RAW_FD_FLAG: u64 = 1 << FLAGS_OFFSET;
 const CREATES_DIRECT_FD_FLAG: u64 = 1 << (FLAGS_OFFSET + 1);
+const IS_INCREMENTAL: u64 = 1 << (FLAGS_OFFSET + 2);
 
 /// Identifies a submitted op.
 ///
@@ -89,10 +90,6 @@ impl Hints {
         self.0 |= CREATES_DIRECT_FD_FLAG;
     }
 
-    pub const fn creates_any_fd(&self) -> bool {
-        self.0 & (CREATES_DIRECT_FD_FLAG | CREATES_RAW_FD_FLAG) != 0
-    }
-
     pub const fn creates_raw_fd(&self) -> bool {
         self.0 & CREATES_RAW_FD_FLAG != 0
     }
@@ -101,16 +98,28 @@ impl Hints {
         self.0 & CREATES_DIRECT_FD_FLAG != 0
     }
 
-    pub const fn set_used_group_id(&mut self, gid: NonZeroU16) {
+    pub const fn set_used_group(&mut self, gid: NonZeroU16) {
         self.0 |= (gid.get() as u64) << BUF_GROUP_OFFSET;
     }
 
-    pub const fn used_group_id(&self) -> Option<NonZeroU16> {
+    pub const fn used_group(&self) -> Option<NonZeroU16> {
         if self.0 & BUF_GROUP_ID_MASK == 0 {
             None
         } else {
             let raw = (self.0 & BUF_GROUP_ID_MASK) >> BUF_GROUP_OFFSET;
             NonZeroU16::new(raw as u16)
         }
+    }
+
+    pub const fn set_is_incremental(&mut self, incremental: bool) {
+        if incremental {
+            self.0 |= IS_INCREMENTAL;
+        } else {
+            self.0 &= !IS_INCREMENTAL;
+        }
+    }
+
+    pub const fn is_incremental(&self) -> bool {
+        self.0 & IS_INCREMENTAL != 0
     }
 }

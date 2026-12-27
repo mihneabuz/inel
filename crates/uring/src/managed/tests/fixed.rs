@@ -15,7 +15,10 @@ use rustix::{
 use crate::managed::{
     Op, Uring,
     buffer::IoBufExt,
-    group::{Fixed, FixedBuf, GroupBuf, GroupPool, SelectBuf, SelectPool, TakeGroupBuf},
+    group::{
+        BufOptions, Fixed, FixedBuf, GroupBuf, GroupPool, SelectBuf, SelectOptions, SelectPool,
+        TakeGroupBuf,
+    },
     ops::{Read, ReadFixed, ReadSelect, Write, WriteFixed},
     tests::{TestRing, TestWaker, block_on, run_own},
 };
@@ -63,7 +66,7 @@ fn fills_every_slot() {
 fn bad_layout_takes_no_slot() {
     let ring = TestRing::with_fixed_buffers(1);
     for align in [64, 3] {
-        let pool = GroupPool::with_align_fixed_in(1, 100, align, &ring, Global);
+        let pool = GroupPool::with_options_fixed(BufOptions::new(1, 100).with_align(align), &ring);
         assert_eq!(pool.err(), Some(Errno::INVAL));
     }
     // above the kernel's 1 GiB, rejected before allocating
@@ -107,8 +110,8 @@ fn single_buffer() {
 #[test]
 fn buffers_are_aligned_and_distinct() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool =
-        GroupPool::with_align_fixed_in(2, page_size() as u32, page_size(), &ring, Global).unwrap();
+    let options = BufOptions::new(2, page_size() as u32).with_align(page_size());
+    let pool = GroupPool::with_options_fixed(options, &ring).unwrap();
     let a = pool.try_take().unwrap();
     let b = pool.try_take().unwrap();
 
@@ -512,14 +515,14 @@ fn pool_needs_room_for_the_free_list() {
     assert_eq!(GroupPool::new(2, 1).err(), Some(Errno::INVAL));
     assert_eq!(GroupPool::new(2, 3).err(), Some(Errno::INVAL));
     assert_eq!(
-        GroupPool::with_align_in(2, 4, 1, Global).err(),
+        GroupPool::with_options(BufOptions::new(2, 4).with_align(1)).err(),
         Some(Errno::INVAL)
     );
     assert_eq!(FixedBuf::new(3, &ring).err(), Some(Errno::INVAL));
 
     // rejected before registering, so the only slot is still free
     assert_eq!(
-        GroupPool::with_align_fixed_in(2, 4, 1, &ring, Global).err(),
+        GroupPool::with_options_fixed(BufOptions::new(2, 4).with_align(1), &ring).err(),
         Some(Errno::INVAL)
     );
     assert!(FixedBuf::new(2, &ring).is_ok());
@@ -529,23 +532,38 @@ fn pool_needs_room_for_the_free_list() {
 fn fixed_select_pool_takes_a_slot() {
     let ring = TestRing::with_fixed_buffers(1);
     assert_eq!(
-        SelectPool::new_fixed(2, 1 << 30, &ring).err(),
+        SelectPool::with_options(
+            BufOptions::new(2, 1 << 30),
+            SelectOptions::new().fixed(),
+            &ring
+        )
+        .err(),
         Some(Errno::INVAL)
     );
 
-    let pool = SelectPool::new_fixed(2, 16, &ring).unwrap();
+    let pool =
+        SelectPool::with_options(BufOptions::new(2, 16), SelectOptions::new().fixed(), &ring)
+            .unwrap();
     assert_eq!(GroupPool::new_fixed(1, 16, &ring).err(), Some(Errno::NXIO));
-    assert_eq!(SelectPool::new_fixed(1, 16, &ring).err(), Some(Errno::NXIO));
+    assert_eq!(
+        SelectPool::with_options(BufOptions::new(1, 16), SelectOptions::new().fixed(), &ring).err(),
+        Some(Errno::NXIO)
+    );
 
     // freed with the group, once the last handle is gone
     drop(pool);
-    assert!(SelectPool::new_fixed(1, 16, &ring).is_ok());
+    assert!(
+        SelectPool::with_options(BufOptions::new(1, 16), SelectOptions::new().fixed(), &ring)
+            .is_ok()
+    );
 }
 
 #[test]
 fn select_then_write_fixed() {
     let ring = TestRing::with_fixed_buffers(1);
-    let pool = SelectPool::new_fixed(2, 16, &ring).unwrap();
+    let pool =
+        SelectPool::with_options(BufOptions::new(2, 16), SelectOptions::new().fixed(), &ring)
+            .unwrap();
     let (rx, tx) = pipe::pipe().unwrap();
     let (out_rx, out_tx) = pipe::pipe().unwrap();
     io::write(&tx, b"hello").unwrap();

@@ -16,7 +16,7 @@ use crate::{
     managed::{
         UringProxy,
         cancellation::Cancellation,
-        completion::CompletionResult,
+        completion::{CompExtra, CompResult},
         id::UringId,
         key::{Hints, Key},
     },
@@ -192,13 +192,13 @@ pub unsafe trait AnyRing: Op {}
 /// a result followed by a single notification. Others may leak resources or panic.
 pub trait SingleOp<U: UringProxy>: Op {
     type Output;
-    fn result(self, cqe: CompletionResult, ring: &U) -> Self::Output;
+    fn result(self, cqe: CompResult, ring: &U) -> Self::Output;
 
     /// Handle a result with `F_MORE`, after which the op is kept as its [`Cancellation`]
     /// until the notification.
     ///
     /// The default panics, for ops that never post `F_MORE`.
-    fn result_more(&mut self, _cqe: CompletionResult) -> Self::Output {
+    fn result_more(&mut self, _cqe: CompResult) -> Self::Output {
         unreachable!("Single-shot op posted a result with more to come")
     }
 }
@@ -221,7 +221,7 @@ pub trait SingleOp<U: UringProxy>: Op {
 /// CQE of a multishot read at EOF, which then just ends the stream.
 pub trait MultiOp<U: UringProxy>: Op {
     type Output;
-    fn result(&mut self, cqe: CompletionResult, ring: &U) -> Option<Self::Output>;
+    fn result(&mut self, cqe: (CompResult, CompExtra), ring: &U) -> Option<Self::Output>;
 }
 
 fn submit_single<U: UringProxy, O: SingleOp<U>>(uring: &U, op: &mut O, waker: Waker) -> Key {
@@ -244,8 +244,12 @@ fn update<U: UringProxy>(uring: &U, key: &Key, waker: &Waker) {
     uring.with(|uring| uring.update(key, waker))
 }
 
-fn result<U: UringProxy>(uring: &U, key: &Key) -> Option<CompletionResult> {
+fn result<U: UringProxy>(uring: &U, key: &Key) -> Option<(CompResult, CompExtra)> {
     uring.with(|uring| uring.result(key))
+}
+
+fn result_only<U: UringProxy>(uring: &U, key: &Key) -> Option<CompResult> {
+    result(uring, key).map(|(res, _)| res)
 }
 
 /// The state of an op.
@@ -361,7 +365,7 @@ impl<O: SingleOp<U>, U: UringProxy> Future for Submission<O, U> {
             }
 
             SubmissionState::Submitted(ref key) => {
-                if let Some(result) = result(&this.uring, key) {
+                if let Some(result) = result_only(&this.uring, key) {
                     // before taking the op, so if it panics, dropping the submission
                     // cancels the op, which keeps what the kernel may still access
                     let more = result.has_more().then(|| this.op.result_more(result));
@@ -421,7 +425,7 @@ impl<O: MultiOp<U>, U: UringProxy> Stream for Submission<O, U> {
                     return Poll::Pending;
                 };
 
-                let has_more = result.has_more();
+                let has_more = result.0.has_more();
                 let res = this.op.result(result, &this.uring);
 
                 if !has_more {

@@ -1,3 +1,4 @@
+mod bitset;
 mod block;
 mod deque;
 mod handle;
@@ -5,6 +6,7 @@ mod slab;
 mod slots;
 mod wait;
 
+pub use bitset::BitSet;
 pub use block::{BufBlock, FreeListBlock};
 pub use deque::Deque;
 pub use handle::{Handle, HandleDrop, Owner};

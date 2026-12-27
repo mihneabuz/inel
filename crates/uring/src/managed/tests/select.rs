@@ -7,6 +7,7 @@ use std::{
 };
 
 use rustix::{
+    fs::{self, Mode, OFlags},
     io::{self, Errno},
     pipe,
 };
@@ -14,7 +15,7 @@ use rustix::{
 use crate::managed::{
     Op, UringProxy,
     fd::IoSrc,
-    group::{RecycledSince, SelectBuf, SelectPool},
+    group::{BufOptions, Fixed, Ordered, RecycledSince, SelectBuf, SelectOptions, SelectPool},
     ops::{ReadSelect, Write},
     tests::{BadFd, Nop, TestRing, TestWaker, block_on, run_own},
 };
@@ -645,4 +646,160 @@ fn pool_of_another_ring_panics() {
     let fut = pin!(unsafe { ReadSelect::new(&rx, &group).run_on_unchecked(other.clone()) });
     assert!(poll_panics(fut));
     assert!(other.is_done());
+}
+
+#[test]
+fn options_pick_the_pool_type() {
+    let ring = TestRing::with_fixed_buffers(1);
+    let pool = SelectPool::with_options(
+        BufOptions::new(4, 64),
+        SelectOptions::new().fixed().ordered(),
+        &ring,
+    )
+    .unwrap();
+    let _: &SelectPool<Fixed, Ordered> = &pool;
+}
+
+#[test]
+fn ordered_pool_works_with_single_buffer_ops() {
+    let ring = TestRing::new();
+    let pool = SelectPool::with_options(
+        BufOptions::new(2, 64),
+        SelectOptions::new().ordered(),
+        &ring,
+    )
+    .unwrap();
+    let (rx, tx) = pipe::pipe().unwrap();
+
+    // more reads than buffers, so the ring has to be refilled in order
+    for msg in [&b"one"[..], b"two", b"three"] {
+        io::write(&tx, msg).unwrap();
+        let fut = pin!(run_own(ReadSelect::new(&rx, &pool), &ring));
+        let buf = block_on(&ring, fut).unwrap();
+        assert_eq!(&*buf, msg);
+    }
+}
+
+fn incremental_pool(ring: &TestRing, count: u16, size: u32) -> SelectPool {
+    SelectPool::with_options(
+        BufOptions::new(count, size),
+        SelectOptions::new().incremental(),
+        ring,
+    )
+    .unwrap()
+}
+
+#[test]
+fn incremental_reads_share_a_buffer() {
+    let ring = TestRing::new();
+    let pool = incremental_pool(&ring, 2, 8);
+    let (rx, tx) = pipe::pipe().unwrap();
+
+    io::write(&tx, b"abc").unwrap();
+    let first = read(&ring, &rx, &pool).unwrap();
+    io::write(&tx, b"de").unwrap();
+    let second = read(&ring, &rx, &pool).unwrap();
+
+    // the second read went on where the first stopped, in the same buffer
+    assert_eq!(&*first, b"abc");
+    assert_eq!(&*second, b"de");
+    assert_eq!(second.as_ptr(), first.as_ptr().wrapping_add(3));
+}
+
+#[test]
+fn incremental_buffer_waits_for_every_slice() {
+    let ring = TestRing::new();
+    let pool = incremental_pool(&ring, 1, 8);
+    let (rx, tx) = pipe::pipe().unwrap();
+
+    // three reads fill the only buffer: a read never goes past its end
+    io::write(&tx, b"abcdefgh").unwrap();
+    let mut slices = Vec::new();
+    let mut received = Vec::new();
+    while received.len() < 8 {
+        let buf = read(&ring, &rx, &pool).unwrap();
+        received.extend_from_slice(&buf);
+        slices.push(buf);
+    }
+    assert_eq!(received, b"abcdefgh");
+
+    // the buffer only goes back once the kernel is done and every slice dropped
+    io::write(&tx, b"x").unwrap();
+    let first = slices.remove(0);
+    drop(slices);
+    assert_eq!(read(&ring, &rx, &pool).err(), Some(Errno::NOBUFS));
+    drop(first);
+    assert_eq!(&*read(&ring, &rx, &pool).unwrap(), b"x");
+}
+
+#[test]
+fn incremental_pool_keeps_its_buffers_in_use() {
+    let ring = TestRing::new();
+    let pool = incremental_pool(&ring, 2, 8);
+    let (rx, tx) = pipe::pipe().unwrap();
+
+    // much more than the pool holds, in pieces that don't line up with it
+    let data: Vec<u8> = (0..100).collect();
+    let mut received = Vec::new();
+    for chunk in data.chunks(5) {
+        io::write(&tx, chunk).unwrap();
+        let mut got = 0;
+        while got < chunk.len() {
+            let buf = read(&ring, &rx, &pool).unwrap();
+            got += buf.len();
+            received.extend_from_slice(&buf);
+        }
+    }
+    assert_eq!(received, data);
+
+    // EOF leaves the buffer with the kernel, which goes on with it later
+    drop(tx);
+    assert!(read(&ring, &rx, &pool).unwrap().is_empty());
+    let (rx, tx) = pipe::pipe().unwrap();
+    io::write(&tx, b"0123456789").unwrap();
+    let mut received = Vec::new();
+    while received.len() < 10 {
+        received.extend_from_slice(&read(&ring, &rx, &pool).unwrap());
+    }
+    assert_eq!(received, b"0123456789");
+}
+
+/// A read of a directory fails after the kernel picked a buffer, and (since it
+/// can't be polled) committed all of it.
+fn read_dir(ring: &TestRing, pool: &SelectPool) -> ReadResult {
+    let dir = fs::open(std::env::temp_dir(), OFlags::DIRECTORY, Mode::empty()).unwrap();
+    let fut = pin!(run_own(ReadSelect::new_at(&dir, pool, 0), ring));
+    block_on(ring, fut)
+}
+
+#[test]
+fn failed_read_returns_its_buffer() {
+    let ring = TestRing::new();
+    let (rx, tx) = pipe::pipe().unwrap();
+
+    for pool in [
+        SelectPool::new(1, 8, &ring).unwrap(),
+        incremental_pool(&ring, 1, 8),
+    ] {
+        assert_eq!(read_dir(&ring, &pool).err(), Some(Errno::ISDIR));
+        // the only buffer is back
+        io::write(&tx, b"abc").unwrap();
+        assert_eq!(&*read(&ring, &rx, &pool).unwrap(), b"abc");
+    }
+}
+
+#[test]
+fn failed_read_finishes_a_partly_used_incremental_buffer() {
+    let ring = TestRing::new();
+    let pool = incremental_pool(&ring, 1, 8);
+    let (rx, tx) = pipe::pipe().unwrap();
+
+    io::write(&tx, b"abc").unwrap();
+    let start = read(&ring, &rx, &pool).unwrap().as_ptr();
+    // takes the rest of the buffer, so the next read starts it over
+    assert_eq!(read_dir(&ring, &pool).err(), Some(Errno::ISDIR));
+    io::write(&tx, b"de").unwrap();
+    let buf = read(&ring, &rx, &pool).unwrap();
+    assert_eq!(&*buf, b"de");
+    assert_eq!(buf.as_ptr(), start);
 }

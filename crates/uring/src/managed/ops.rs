@@ -14,9 +14,9 @@ use crate::{
         UringProxy,
         buffer::{InFlight, IoBuf, IoBufBundle, IoBufBundleMut, IoBufFixed, IoBufMut},
         cancellation::Cancellation,
-        completion::CompletionResult,
+        completion::{CompExtra, CompResult},
         fd::{DirectFd, IoSrc, RawSrc, UringFd},
-        group::{Fix, SelectBuf, SelectPool, UnFixed},
+        group::{Fix, Order, Ordered, SelectBuf, SelectBundle, SelectPool, UnFixed},
         id::UringId,
         key::Hints,
         submission::{AnyRing, MultiOp, Op, Scratch, SingleOp},
@@ -56,7 +56,7 @@ impl Offset for At {
     }
 }
 
-const fn expect_positive(res: &CompletionResult) -> Result<usize, Errno> {
+const fn expect_positive(res: &CompResult) -> Result<usize, Errno> {
     let ret = res.result();
     if ret < 0 {
         Err(Errno::from_raw_os_error(-ret))
@@ -117,7 +117,7 @@ unsafe impl<B: IoBufMut, O: Offset> AnyRing for Read<'_, B, O> {}
 impl<U: UringProxy, B: IoBufMut, O: Offset> SingleOp<U> for Read<'_, B, O> {
     type Output = (B, Result<usize, Errno>);
 
-    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, _: &U) -> Self::Output {
         let res = expect_positive(&cqe);
         // SAFETY: we got the CQE, so the kernel is done with the buffer
         let buf = match res {
@@ -180,7 +180,7 @@ unsafe impl<B: IoBuf, O: Offset> AnyRing for Write<'_, B, O> {}
 impl<U: UringProxy, B: IoBuf, O: Offset> SingleOp<U> for Write<'_, B, O> {
     type Output = (B, Result<usize, Errno>);
 
-    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, _: &U) -> Self::Output {
         // SAFETY: we got the CQE, so the kernel is done with the buffer
         let buf = unsafe { self.buf.into_inner() };
         (buf, expect_positive(&cqe))
@@ -246,7 +246,7 @@ unsafe impl<T: IoBufBundleMut, O: Offset> AnyRing for ReadVectored<'_, T, O> {}
 impl<U: UringProxy, T: IoBufBundleMut, O: Offset> SingleOp<U> for ReadVectored<'_, T, O> {
     type Output = (T, Result<usize, Errno>);
 
-    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, _: &U) -> Self::Output {
         let res = expect_positive(&cqe);
         // SAFETY: we got the CQE, so the kernel is done with the buffers, and
         // it filled them in order
@@ -313,7 +313,7 @@ unsafe impl<T: IoBufBundle, O: Offset> AnyRing for WriteVectored<'_, T, O> {}
 impl<U: UringProxy, T: IoBufBundle, O: Offset> SingleOp<U> for WriteVectored<'_, T, O> {
     type Output = (T, Result<usize, Errno>);
 
-    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, _: &U) -> Self::Output {
         // SAFETY: we got the CQE, so the kernel is done with the buffers
         let bufs = unsafe { T::from_bundle(self.bufs) };
         (bufs, expect_positive(&cqe))
@@ -376,7 +376,7 @@ unsafe impl<B: IoBufFixed + IoBufMut, O: Offset> AnyRing for ReadFixed<'_, B, O>
 impl<U: UringProxy, B: IoBufFixed + IoBufMut, O: Offset> SingleOp<U> for ReadFixed<'_, B, O> {
     type Output = (B, Result<usize, Errno>);
 
-    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, _: &U) -> Self::Output {
         let res = expect_positive(&cqe);
         // SAFETY: we got the CQE, so the kernel is done with the buffer
         let buf = match res {
@@ -443,7 +443,7 @@ unsafe impl<B: IoBufFixed + IoBuf, O: Offset> AnyRing for WriteFixed<'_, B, O> {
 impl<U: UringProxy, B: IoBufFixed + IoBuf, O: Offset> SingleOp<U> for WriteFixed<'_, B, O> {
     type Output = (B, Result<usize, Errno>);
 
-    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, _: &U) -> Self::Output {
         // SAFETY: we got the CQE, so the kernel is done with the buffer
         let buf = unsafe { self.buf.into_inner() };
         (buf, expect_positive(&cqe))
@@ -509,14 +509,14 @@ unsafe impl<B: IoBufFixed + IoBuf> AnyRing for SendZc<'_, B> {}
 impl<U: UringProxy, B: IoBufFixed + IoBuf> SingleOp<U> for SendZc<'_, B> {
     type Output = Result<usize, Errno>;
 
-    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, _: &U) -> Self::Output {
         // SAFETY: no notification follows (or it was merged in), so the kernel
         // is done with the buffer
         drop(unsafe { self.buf.into_inner() });
         expect_positive(&cqe)
     }
 
-    fn result_more(&mut self, cqe: CompletionResult) -> Self::Output {
+    fn result_more(&mut self, cqe: CompResult) -> Self::Output {
         expect_positive(&cqe)
     }
 }
@@ -541,20 +541,20 @@ pub struct ReadSelect<'a, O: Offset = Current, F: Fix = UnFixed> {
 }
 
 impl<'a, F: Fix> ReadSelect<'a, Current, F> {
-    pub fn new(src: &'a impl IoSrc, pool: &SelectPool<F>) -> Self {
+    pub fn new<O: Order>(src: &'a impl IoSrc, pool: &SelectPool<F, O>) -> Self {
         Self {
             src: src.raw_src(),
-            pool: pool.clone(),
+            pool: pool.forget_order(),
             offset: Current,
         }
     }
 }
 
 impl<'a, F: Fix> ReadSelect<'a, At, F> {
-    pub fn new_at(src: &'a impl IoSrc, pool: &SelectPool<F>, offset: usize) -> Self {
+    pub fn new_at<O: Order>(src: &'a impl IoSrc, pool: &SelectPool<F, O>, offset: usize) -> Self {
         Self {
             src: src.raw_src(),
-            pool: pool.clone(),
+            pool: pool.forget_order(),
             offset: At(offset),
         }
     }
@@ -569,7 +569,8 @@ unsafe impl<O: Offset, F: Fix> Op for ReadSelect<'_, O, F> {
         sqe.prep_read(self.src.raw_fd(), ptr::null_mut(), size, offset);
         sqe.add_flag(self.src.flags());
         sqe.buffer_select(self.pool.gid().get());
-        hints.set_used_group_id(self.pool.gid());
+        hints.set_used_group(self.pool.gid());
+        hints.set_is_incremental(self.pool.is_incremental());
     }
 
     fn cancel(self) -> (Cancellation, bool) {
@@ -584,16 +585,16 @@ unsafe impl<O: Offset, F: Fix> Op for ReadSelect<'_, O, F> {
 impl<U: UringProxy, O: Offset, F: Fix> SingleOp<U> for ReadSelect<'_, O, F> {
     type Output = Result<SelectBuf<F>, Errno>;
 
-    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, _: &U) -> Self::Output {
         match (expect_positive(&cqe), cqe.buffer_id()) {
             // SAFETY: we got the CQE, so the kernel is done with the buffer and
             // wrote exactly the number of bytes it returned
-            (Ok(n), Some(bid)) => Ok(unsafe { self.pool.take(bid, n as u32) }),
+            (Ok(n), Some(bid)) => Ok(unsafe { self.pool.take_buf(bid, n as u32, cqe.offset()) }),
             (Err(err), None) => Err(err),
             (Err(err), Some(bid)) => {
                 // SAFETY: the bid comes from this CQE, and 0 bytes are always
                 // initialized
-                drop(unsafe { self.pool.take(bid, 0) });
+                drop(unsafe { self.pool.take_buf(bid, 0, cqe.offset()) });
                 Err(err)
             }
             (Ok(_), None) => unreachable!("buffer select read completed without a buffer"),
@@ -617,10 +618,10 @@ pub struct ReadSelectMulti<'a, F: Fix = UnFixed> {
 }
 
 impl<'a, F: Fix> ReadSelectMulti<'a, F> {
-    pub fn new(src: &'a impl IoSrc, pool: &SelectPool<F>) -> Self {
+    pub fn new<O: Order>(src: &'a impl IoSrc, pool: &SelectPool<F, O>) -> Self {
         Self {
             src: src.raw_src(),
-            pool: pool.clone(),
+            pool: pool.forget_order(),
         }
     }
 }
@@ -637,7 +638,8 @@ unsafe impl<F: Fix> Op for ReadSelectMulti<'_, F> {
             self.pool.gid().get(),
         );
         sqe.add_flag(self.src.flags());
-        hints.set_used_group_id(self.pool.gid());
+        hints.set_used_group(self.pool.gid());
+        hints.set_is_incremental(self.pool.is_incremental());
     }
 
     fn cancel(self) -> (Cancellation, bool) {
@@ -652,16 +654,21 @@ unsafe impl<F: Fix> Op for ReadSelectMulti<'_, F> {
 impl<U: UringProxy, F: Fix> MultiOp<U> for ReadSelectMulti<'_, F> {
     type Output = Result<SelectBuf<F>, Errno>;
 
-    fn result(&mut self, cqe: CompletionResult, _: &U) -> Option<Self::Output> {
-        match (expect_positive(&cqe), cqe.buffer_id()) {
+    fn result(&mut self, cqe: (CompResult, CompExtra), _: &U) -> Option<Self::Output> {
+        match (expect_positive(&cqe.0), cqe.0.buffer_id()) {
             // SAFETY: the kernel is done with the buffer and wrote exactly n bytes
-            (Ok(n), Some(bid)) => Some(Ok(unsafe { self.pool.clone().take(bid, n as u32) })),
+            (Ok(n), Some(bid)) => {
+                let off = cqe.0.offset();
+                Some(Ok(unsafe {
+                    self.pool.clone().take_buf(bid, n as u32, off)
+                }))
+            }
             // EOF, the final CQE carries no buffer
             (Ok(0), None) => None,
             (Err(err), None) => Some(Err(err)),
             (Err(err), Some(bid)) => {
                 // SAFETY: the bid comes from this CQE, and 0 bytes are always initialized
-                drop(unsafe { self.pool.clone().take(bid, 0) });
+                drop(unsafe { self.pool.clone().take_buf(bid, 0, cqe.0.offset()) });
                 Some(Err(err))
             }
             (Ok(_), None) => unreachable!("buffer select read completed without a buffer"),
@@ -708,7 +715,7 @@ unsafe impl AnyRing for Open<'_> {}
 impl<U: UringProxy> SingleOp<U> for Open<'_> {
     type Output = Result<UringFd<U>, Errno>;
 
-    fn result(self, cqe: CompletionResult, ring: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, ring: &U) -> Self::Output {
         let fd = expect_positive(&cqe)?;
         // SAFETY: the kernel just opened the fd for this op, nothing else owns it
         Ok(unsafe { UringFd::from_raw(fd as RawFd, ring.clone()) })
@@ -757,7 +764,7 @@ unsafe impl AnyRing for OpenDirect<'_> {}
 impl<U: UringProxy> SingleOp<U> for OpenDirect<'_> {
     type Output = Result<DirectFd<U>, Errno>;
 
-    fn result(self, cqe: CompletionResult, ring: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, ring: &U) -> Self::Output {
         let slot = expect_positive(&cqe)?;
         // SAFETY: the kernel allocated the slot for this op in `ring`'s table
         // (the one it ran on), and nothing else owns it
@@ -808,7 +815,7 @@ unsafe impl AnyRing for Socket {}
 impl<U: UringProxy> SingleOp<U> for Socket {
     type Output = Result<UringFd<U>, Errno>;
 
-    fn result(self, cqe: CompletionResult, ring: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, ring: &U) -> Self::Output {
         let fd = expect_positive(&cqe)?;
         // SAFETY: the kernel just created the fd for this op, nothing else owns it
         Ok(unsafe { UringFd::from_raw(fd as RawFd, ring.clone()) })
@@ -861,7 +868,7 @@ unsafe impl AnyRing for SocketDirect {}
 impl<U: UringProxy> SingleOp<U> for SocketDirect {
     type Output = Result<DirectFd<U>, Errno>;
 
-    fn result(self, cqe: CompletionResult, ring: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, ring: &U) -> Self::Output {
         let slot = expect_positive(&cqe)?;
         // SAFETY: the kernel allocated the slot for this op in `ring`'s table
         // (the one it ran on), and nothing else owns it
@@ -905,7 +912,7 @@ unsafe impl<A: SocketAddrArg> AnyRing for Bind<'_, A> {}
 impl<U: UringProxy, A: SocketAddrArg> SingleOp<U> for Bind<'_, A> {
     type Output = Result<(), Errno>;
 
-    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, _: &U) -> Self::Output {
         expect_positive(&cqe).map(drop)
     }
 }
@@ -944,7 +951,7 @@ unsafe impl AnyRing for Listen<'_> {}
 impl<U: UringProxy> SingleOp<U> for Listen<'_> {
     type Output = Result<(), Errno>;
 
-    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, _: &U) -> Self::Output {
         expect_positive(&cqe).map(drop)
     }
 }
@@ -985,7 +992,7 @@ unsafe impl<A: SocketAddrArg> AnyRing for Connect<'_, A> {}
 impl<U: UringProxy, A: SocketAddrArg> SingleOp<U> for Connect<'_, A> {
     type Output = Result<(), Errno>;
 
-    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, _: &U) -> Self::Output {
         expect_positive(&cqe).map(drop)
     }
 }
@@ -1034,7 +1041,7 @@ unsafe impl AnyRing for Accept<'_> {}
 impl<U: UringProxy> SingleOp<U> for Accept<'_> {
     type Output = Result<UringFd<U>, Errno>;
 
-    fn result(self, cqe: CompletionResult, ring: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, ring: &U) -> Self::Output {
         let fd = expect_positive(&cqe)?;
         // SAFETY: the kernel just created the fd for this op, nothing else owns it
         Ok(unsafe { UringFd::from_raw(fd as RawFd, ring.clone()) })
@@ -1086,7 +1093,7 @@ unsafe impl AnyRing for AcceptDirect<'_> {}
 impl<U: UringProxy> SingleOp<U> for AcceptDirect<'_> {
     type Output = Result<DirectFd<U>, Errno>;
 
-    fn result(self, cqe: CompletionResult, ring: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, ring: &U) -> Self::Output {
         let slot = expect_positive(&cqe)?;
         // SAFETY: the kernel allocated the slot for this op in `ring`'s table
         // (the one it ran on), and nothing else owns it
@@ -1138,8 +1145,8 @@ unsafe impl AnyRing for AcceptMulti<'_> {}
 impl<U: UringProxy> MultiOp<U> for AcceptMulti<'_> {
     type Output = Result<UringFd<U>, Errno>;
 
-    fn result(&mut self, cqe: CompletionResult, ring: &U) -> Option<Self::Output> {
-        let res = expect_positive(&cqe).map(|fd| {
+    fn result(&mut self, cqe: (CompResult, CompExtra), ring: &U) -> Option<Self::Output> {
+        let res = expect_positive(&cqe.0).map(|fd| {
             // SAFETY: the kernel just created the fd for this op, nothing else owns it
             unsafe { UringFd::from_raw(fd as RawFd, ring.clone()) }
         });
@@ -1193,8 +1200,8 @@ unsafe impl AnyRing for AcceptDirectMulti<'_> {}
 impl<U: UringProxy> MultiOp<U> for AcceptDirectMulti<'_> {
     type Output = Result<DirectFd<U>, Errno>;
 
-    fn result(&mut self, cqe: CompletionResult, ring: &U) -> Option<Self::Output> {
-        let res = expect_positive(&cqe).map(|slot| {
+    fn result(&mut self, cqe: (CompResult, CompExtra), ring: &U) -> Option<Self::Output> {
+        let res = expect_positive(&cqe.0).map(|slot| {
             // SAFETY: the kernel allocated the slot for this op in `ring`'s
             // table (the one it ran on), and nothing else owns it
             unsafe { DirectFd::from_raw(slot as u32, ring.clone()) }
@@ -1250,7 +1257,7 @@ unsafe impl<B: IoBuf> AnyRing for Send<'_, B> {}
 impl<U: UringProxy, B: IoBuf> SingleOp<U> for Send<'_, B> {
     type Output = (B, Result<usize, Errno>);
 
-    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, _: &U) -> Self::Output {
         // SAFETY: we got the CQE, so the kernel is done with the buffer
         let buf = unsafe { self.buf.into_inner() };
         (buf, expect_positive(&cqe))
@@ -1305,7 +1312,7 @@ unsafe impl<B: IoBufMut> AnyRing for Recv<'_, B> {}
 impl<U: UringProxy, B: IoBufMut> SingleOp<U> for Recv<'_, B> {
     type Output = (B, Result<usize, Errno>);
 
-    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, _: &U) -> Self::Output {
         let res = expect_positive(&cqe);
         // SAFETY: we got the CQE, so the kernel is done with the buffer
         let buf = match res {
@@ -1368,7 +1375,7 @@ unsafe impl<B: IoBuf, A: SocketAddrArg> AnyRing for SendTo<'_, B, A> {}
 impl<U: UringProxy, B: IoBuf, A: SocketAddrArg> SingleOp<U> for SendTo<'_, B, A> {
     type Output = (B, Result<usize, Errno>);
 
-    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, _: &U) -> Self::Output {
         // SAFETY: we got the CQE, so the kernel is done with the buffer
         let buf = unsafe { self.buf.into_inner() };
         (buf, expect_positive(&cqe))
@@ -1392,14 +1399,18 @@ pub struct RecvMulti<'a, F: Fix = UnFixed> {
 }
 
 impl<'a, F: Fix> RecvMulti<'a, F> {
-    pub fn new(src: &'a impl IoSrc, pool: &SelectPool<F>) -> Self {
+    pub fn new<O: Order>(src: &'a impl IoSrc, pool: &SelectPool<F, O>) -> Self {
         Self::with_flags(src, pool, RecvFlags::empty())
     }
 
-    pub fn with_flags(src: &'a impl IoSrc, pool: &SelectPool<F>, flags: RecvFlags) -> Self {
+    pub fn with_flags<O: Order>(
+        src: &'a impl IoSrc,
+        pool: &SelectPool<F, O>,
+        flags: RecvFlags,
+    ) -> Self {
         Self {
             src: src.raw_src(),
-            pool: pool.clone(),
+            pool: pool.forget_order(),
             flags,
         }
     }
@@ -1413,7 +1424,8 @@ unsafe impl<F: Fix> Op for RecvMulti<'_, F> {
         sqe.prep_recv_multishot(self.src.raw_fd(), ptr::null_mut(), 0, self.flags);
         sqe.buffer_select(self.pool.gid().get());
         sqe.add_flag(self.src.flags());
-        hints.set_used_group_id(self.pool.gid());
+        hints.set_used_group(self.pool.gid());
+        hints.set_is_incremental(self.pool.is_incremental());
     }
 
     fn cancel(self) -> (Cancellation, bool) {
@@ -1428,19 +1440,158 @@ unsafe impl<F: Fix> Op for RecvMulti<'_, F> {
 impl<U: UringProxy, F: Fix> MultiOp<U> for RecvMulti<'_, F> {
     type Output = Result<SelectBuf<F>, Errno>;
 
-    fn result(&mut self, cqe: CompletionResult, _: &U) -> Option<Self::Output> {
-        match (expect_positive(&cqe), cqe.buffer_id()) {
+    fn result(&mut self, cqe: (CompResult, CompExtra), _: &U) -> Option<Self::Output> {
+        match (expect_positive(&cqe.0), cqe.0.buffer_id()) {
             // SAFETY: the kernel is done with the buffer and wrote exactly n bytes
-            (Ok(n), Some(bid)) => Some(Ok(unsafe { self.pool.clone().take(bid, n as u32) })),
+            (Ok(n), Some(bid)) => {
+                let off = cqe.0.offset();
+                Some(Ok(unsafe {
+                    self.pool.clone().take_buf(bid, n as u32, off)
+                }))
+            }
             // the peer shut down, the final CQE carries no buffer
             (Ok(0), None) => None,
             (Err(err), None) => Some(Err(err)),
             (Err(err), Some(bid)) => {
                 // SAFETY: the bid comes from this CQE, and 0 bytes are always initialized
-                drop(unsafe { self.pool.clone().take(bid, 0) });
+                drop(unsafe { self.pool.clone().take_buf(bid, 0, cqe.0.offset()) });
                 Some(Err(err))
             }
             (Ok(_), None) => unreachable!("buffer select recv completed without a buffer"),
+        }
+    }
+}
+
+/// A receive into as many buffers of `pool` as the available data fills, in
+/// one completion, handed out as a [`SelectBundle`]. Needs Linux 6.10.
+///
+/// The pool must be [`Ordered`]: the kernel only reports the first buffer, and
+/// in an ordered pool the others are the ones after it.
+///
+/// Fails with `ENOBUFS` if the pool has no free buffer. Holds its own handle to
+/// the pool, like [`ReadSelect`], and has to be run with
+/// [`Op::run_on_unchecked`] too.
+pub struct RecvBundle<'a, F: Fix = UnFixed> {
+    src: RawSrc<'a>,
+    pool: SelectPool<F>,
+    flags: RecvFlags,
+}
+
+impl<'a, F: Fix> RecvBundle<'a, F> {
+    pub fn new(src: &'a impl IoSrc, pool: &SelectPool<F, Ordered>) -> Self {
+        Self::with_flags(src, pool, RecvFlags::empty())
+    }
+
+    pub fn with_flags(
+        src: &'a impl IoSrc,
+        pool: &SelectPool<F, Ordered>,
+        flags: RecvFlags,
+    ) -> Self {
+        Self {
+            src: src.raw_src(),
+            pool: pool.forget_order(),
+            flags,
+        }
+    }
+}
+
+// SAFETY: the SQE references no memory, the kernel picks buffers from the
+// pool, whose handle is handed over on cancel
+unsafe impl<F: Fix> Op for RecvBundle<'_, F> {
+    fn prep(&mut self, sqe: &mut Sqe, hints: &mut Hints, _scratch: &Scratch) {
+        sqe.prep_recv_bundle(self.src.raw_fd(), 0, self.flags);
+        sqe.buffer_select(self.pool.gid().get());
+        sqe.add_flag(self.src.flags());
+        hints.set_used_group(self.pool.gid());
+        hints.set_is_incremental(self.pool.is_incremental());
+    }
+
+    fn cancel(self) -> (Cancellation, bool) {
+        (self.pool.into_cancel(), true)
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid) && self.pool.matches(uid)
+    }
+}
+
+/// The bundle of a bundle receive's CQE: empty when the peer shut down.
+fn take_bundle<F: Fix>(pool: SelectPool<F>, cqe: &CompResult) -> Result<SelectBundle<F>, Errno> {
+    let n = expect_positive(cqe)?;
+    match cqe.buffer_id() {
+        // SAFETY: the kernel is done with the buffers and filled exactly n
+        // bytes, in order, from the offset in the first one
+        Some(bid) => Ok(unsafe { pool.take_bundle(bid, n as u32, cqe.offset()) }),
+        None if n == 0 => Ok(SelectBundle::empty(pool)),
+        None => unreachable!("bundle recv completed without a buffer"),
+    }
+}
+
+impl<U: UringProxy, F: Fix> SingleOp<U> for RecvBundle<'_, F> {
+    type Output = Result<SelectBundle<F>, Errno>;
+
+    fn result(self, cqe: CompResult, _: &U) -> Self::Output {
+        take_bundle(self.pool, &cqe)
+    }
+}
+
+/// The multishot variant of [`RecvBundle`]: a stream of bundles, one per
+/// receive, for as long as data keeps arriving.
+///
+/// The stream ends when the peer shuts down its side, or after the first
+/// error, like [`RecvMulti`].
+pub struct RecvBundleMulti<'a, F: Fix = UnFixed> {
+    src: RawSrc<'a>,
+    pool: SelectPool<F>,
+    flags: RecvFlags,
+}
+
+impl<'a, F: Fix> RecvBundleMulti<'a, F> {
+    pub fn new(src: &'a impl IoSrc, pool: &SelectPool<F, Ordered>) -> Self {
+        Self::with_flags(src, pool, RecvFlags::empty())
+    }
+
+    pub fn with_flags(
+        src: &'a impl IoSrc,
+        pool: &SelectPool<F, Ordered>,
+        flags: RecvFlags,
+    ) -> Self {
+        Self {
+            src: src.raw_src(),
+            pool: pool.forget_order(),
+            flags,
+        }
+    }
+}
+
+// SAFETY: the SQE references no memory, the kernel picks buffers from the
+// pool, whose handle is handed over on cancel
+unsafe impl<F: Fix> Op for RecvBundleMulti<'_, F> {
+    fn prep(&mut self, sqe: &mut Sqe, hints: &mut Hints, _scratch: &Scratch) {
+        sqe.prep_recv_bundle_multishot(self.src.raw_fd(), self.flags);
+        sqe.buffer_select(self.pool.gid().get());
+        sqe.add_flag(self.src.flags());
+        hints.set_used_group(self.pool.gid());
+        hints.set_is_incremental(self.pool.is_incremental());
+    }
+
+    fn cancel(self) -> (Cancellation, bool) {
+        (self.pool.into_cancel(), true)
+    }
+
+    fn matches(&self, uid: UringId) -> bool {
+        self.src.matches(uid) && self.pool.matches(uid)
+    }
+}
+
+impl<U: UringProxy, F: Fix> MultiOp<U> for RecvBundleMulti<'_, F> {
+    type Output = Result<SelectBundle<F>, Errno>;
+
+    fn result(&mut self, cqe: (CompResult, CompExtra), _: &U) -> Option<Self::Output> {
+        match take_bundle(self.pool.clone(), &cqe.0) {
+            // the peer shut down
+            Ok(bundle) if bundle.is_empty() && !cqe.0.has_more() => None,
+            res => Some(res),
         }
     }
 }
@@ -1479,7 +1630,7 @@ unsafe impl AnyRing for Shutdown<'_> {}
 impl<U: UringProxy> SingleOp<U> for Shutdown<'_> {
     type Output = Result<(), Errno>;
 
-    fn result(self, cqe: CompletionResult, _: &U) -> Self::Output {
+    fn result(self, cqe: CompResult, _: &U) -> Self::Output {
         expect_positive(&cqe).map(drop)
     }
 }

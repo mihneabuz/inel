@@ -45,7 +45,7 @@ use crate::{
 
 use super::{
     cancellation::Cancellation,
-    completion::CompletionResult,
+    completion::{CompExtra, CompResult},
     submission::{MultiOp, SingleOp},
 };
 
@@ -200,14 +200,14 @@ unsafe impl AnyRing for Nop {}
 
 impl<U: UringProxy> SingleOp<U> for Nop {
     type Output = i32;
-    fn result(self, cqe: CompletionResult, _: &U) -> i32 {
+    fn result(self, cqe: CompResult, _: &U) -> i32 {
         cqe.result()
     }
 }
 
 impl<U: UringProxy> MultiOp<U> for Nop {
     type Output = i32;
-    fn result(&mut self, cqe: CompletionResult, _: &U) -> Option<i32> {
+    fn result(&mut self, (cqe, _): (CompResult, CompExtra), _: &U) -> Option<i32> {
         Some(cqe.result())
     }
 }
@@ -241,12 +241,12 @@ unsafe impl AnyRing for OwnedOp {}
 
 impl<U: UringProxy> SingleOp<U> for OwnedOp {
     type Output = ();
-    fn result(self, _: CompletionResult, _: &U) {}
+    fn result(self, _: CompResult, _: &U) {}
 }
 
 impl<U: UringProxy> MultiOp<U> for OwnedOp {
     type Output = ();
-    fn result(&mut self, _: CompletionResult, _: &U) -> Option<()> {
+    fn result(&mut self, _: (CompResult, CompExtra), _: &U) -> Option<()> {
         Some(())
     }
 }
@@ -287,14 +287,14 @@ unsafe impl AnyRing for Timeout {}
 
 impl<U: UringProxy> SingleOp<U> for Timeout {
     type Output = i32;
-    fn result(self, cqe: CompletionResult, _: &U) -> i32 {
+    fn result(self, cqe: CompResult, _: &U) -> i32 {
         cqe.result()
     }
 }
 
 impl<U: UringProxy> MultiOp<U> for Timeout {
     type Output = i32;
-    fn result(&mut self, cqe: CompletionResult, _: &U) -> Option<i32> {
+    fn result(&mut self, (cqe, _): (CompResult, CompExtra), _: &U) -> Option<i32> {
         Some(cqe.result())
     }
 }
@@ -325,17 +325,17 @@ impl Wake for TestWaker {
     }
 }
 
-pub fn ok(res: i32) -> CompletionResult {
-    CompletionResult::raw(res, rustix::io_uring::IoringCqeFlags::empty())
+pub fn ok(res: i32) -> CompResult {
+    CompResult::raw(res, rustix::io_uring::IoringCqeFlags::empty())
 }
 
-pub fn ok_more(res: i32) -> CompletionResult {
-    CompletionResult::raw(res, rustix::io_uring::IoringCqeFlags::MORE)
+pub fn ok_more(res: i32) -> CompResult {
+    CompResult::raw(res, rustix::io_uring::IoringCqeFlags::MORE)
 }
 
 /// The notification of a zero-copy send.
-pub fn notif() -> CompletionResult {
-    CompletionResult::raw(0, rustix::io_uring::IoringCqeFlags::NOTIF)
+pub fn notif() -> CompResult {
+    CompResult::raw(0, rustix::io_uring::IoringCqeFlags::NOTIF)
 }
 
 pub struct DropFlag(Arc<AtomicBool>);

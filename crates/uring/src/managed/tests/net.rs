@@ -16,10 +16,10 @@ use rustix::{
 use crate::managed::{
     Op, UringProxy,
     fd::{DirectFd, IoSrc, UringFd},
-    group::SelectPool,
+    group::{BufOptions, Ordered, SelectBundle, SelectOptions, SelectPool, UnFixed},
     ops::{
         Accept, AcceptDirect, AcceptDirectMulti, AcceptMulti, Bind, Connect, Listen, Recv,
-        RecvMulti, Send, SendTo, Shutdown, Socket, SocketDirect,
+        RecvBundle, RecvBundleMulti, RecvMulti, Send, SendTo, Shutdown, Socket, SocketDirect,
     },
     submission::{AnyRing, SingleOp},
     tests::{TestRing, TestWaker, block_on, run_own},
@@ -531,4 +531,137 @@ fn send_to_unconnected_stream_fails() {
     let send = SendTo::with_flags(&fd, &b"hello"[..], &addr, SendFlags::NOSIGNAL);
     let (_, res) = run(&ring, send);
     assert!(res.is_err());
+}
+
+fn ordered_pool(ring: &TestRing, count: u16, size: u32) -> SelectPool<UnFixed, Ordered> {
+    SelectPool::with_options(
+        BufOptions::new(count, size),
+        SelectOptions::new().ordered(),
+        ring,
+    )
+    .unwrap()
+}
+
+/// Takes the buffers out of `bundle`, checking they are filled in order.
+fn drain_bundle(bundle: SelectBundle, size: usize, out: &mut Vec<u8>) {
+    let len = bundle.len();
+    let start = out.len();
+    let mut bufs = bundle.enumerate().peekable();
+    while let Some((idx, buf)) = bufs.next() {
+        // every buffer but the last is filled to its end, and all but the
+        // first (which may start into an incremental buffer) are whole
+        if bufs.peek().is_some() {
+            assert!(idx == 0 || buf.len() == size);
+            assert_eq!(buf.as_ptr().addr() % size + buf.len(), size);
+        }
+        out.extend_from_slice(&buf);
+    }
+    assert_eq!(out.len() - start, len);
+}
+
+/// Receives bundles until `len` bytes came in.
+fn recv_bundles(
+    ring: &TestRing,
+    rx: &impl IoSrc,
+    pool: &SelectPool<UnFixed, Ordered>,
+    len: usize,
+) -> Vec<u8> {
+    let mut received = Vec::new();
+    while received.len() < len {
+        let bundle = block_on(ring, pin!(run_own(RecvBundle::new(rx, pool), ring))).unwrap();
+        assert!(!bundle.is_empty());
+        drain_bundle(bundle, pool.buf_size() as usize, &mut received);
+    }
+    received
+}
+
+#[test]
+fn recv_bundle_fills_consecutive_buffers() {
+    let ring = TestRing::new();
+    let pool = ordered_pool(&ring, 4, 4);
+    let (client, server) = connected(&ring);
+
+    // more than the pool holds at once, so it has to be recycled in between
+    for msg in [&b"hello world"[..], b"0123456789abcdef", b"xyz"] {
+        run(&ring, Send::new(&client, msg)).1.unwrap();
+        assert_eq!(recv_bundles(&ring, &server, &pool, msg.len()), msg);
+    }
+}
+
+#[test]
+fn recv_bundle_at_eof_is_empty() {
+    let ring = TestRing::new();
+    let pool = ordered_pool(&ring, 4, 4);
+    let (client, server) = connected(&ring);
+    run(&ring, Shutdown::new(&client, net::Shutdown::Write)).unwrap();
+
+    let bundle = block_on(&ring, pin!(run_own(RecvBundle::new(&server, &pool), &ring))).unwrap();
+    assert!(bundle.is_empty());
+    assert_eq!(bundle.count(), 0);
+
+    // no buffer was lost or put back twice: all of them still fill in order
+    let (client, server) = connected(&ring);
+    run(&ring, Send::new(&client, &b"0123456789abcdef"[..]))
+        .1
+        .unwrap();
+    assert_eq!(recv_bundles(&ring, &server, &pool, 16), b"0123456789abcdef");
+}
+
+#[test]
+fn dropped_bundle_returns_its_buffers() {
+    let ring = TestRing::new();
+    let pool = ordered_pool(&ring, 4, 4);
+    let (client, server) = connected(&ring);
+
+    for _ in 0..3 {
+        run(&ring, Send::new(&client, &b"0123456789abcdef"[..]))
+            .1
+            .unwrap();
+        let mut left = 16;
+        while left > 0 {
+            // taking only the first buffer, the rest go back with the bundle
+            let mut bundle =
+                block_on(&ring, pin!(run_own(RecvBundle::new(&server, &pool), &ring))).unwrap();
+            left -= bundle.len();
+            drop(bundle.next());
+        }
+    }
+}
+
+#[test]
+fn recv_bundle_multi_until_eof() {
+    let ring = TestRing::new();
+    let pool = ordered_pool(&ring, 4, 4);
+    let (client, server) = connected(&ring);
+    let mut stream = pin!(run_own(RecvBundleMulti::new(&server, &pool), &ring));
+    submit(stream.as_mut());
+
+    run(&ring, Send::new(&client, &b"hello world"[..]))
+        .1
+        .unwrap();
+    run(&ring, Shutdown::new(&client, net::Shutdown::Write)).unwrap();
+
+    let mut received = Vec::new();
+    while let Some(bundle) = next(&ring, stream.as_mut()) {
+        drain_bundle(bundle.unwrap(), 4, &mut received);
+    }
+    assert_eq!(received, b"hello world");
+}
+
+#[test]
+fn recv_bundle_incremental() {
+    let ring = TestRing::new();
+    let pool = SelectPool::with_options(
+        BufOptions::new(4, 4),
+        SelectOptions::new().ordered().incremental(),
+        &ring,
+    )
+    .unwrap();
+    let (client, server) = connected(&ring);
+
+    // bundles that start and end inside buffers, and wrap around the ring
+    for msg in [&b"abc"[..], b"defgh", b"0123456789abcdef", b"x", b"yz"] {
+        run(&ring, Send::new(&client, msg)).1.unwrap();
+        assert_eq!(recv_bundles(&ring, &server, &pool, msg.len()), msg);
+    }
 }
